@@ -1,0 +1,25 @@
+{
+  "name": "discord-server-builder",
+  "version": "1.0.0",
+  "description": "Discord Server Builder Bot - Membangun struktur server Discord secara otomatis dan aman",
+  "main": "src/index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "deploy-commands": "node scripts/deploy-commands.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "keywords": [
+    "discord",
+    "discord.js",
+    "server-builder",
+    "bot"
+  ],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "discord.js": "^14.18.0",
+    "dotenv": "^16.4.7"
+  }
+}

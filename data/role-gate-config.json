@@ -1,0 +1,35 @@
+{
+  "guild-reconcile-test-1": {
+    "channelId": "ch-pilih",
+    "guildId": "guild-reconcile-test-1",
+    "updatedAt": "2026-10-26T06:57:21.266Z"
+  },
+  "guild-test-misplaced-root": {
+    "channelId": "ch-pilih",
+    "guildId": "guild-test-misplaced-root",
+    "updatedAt": "2026-10-26T06:57:21.278Z"
+  },
+  "1478737637467750580": {
+    "channelId": "1564118878014144542",
+    "memberRoleId": "1563569663516876890",
+    "choiceRoleIds": {
+      "male": "1523316443427504148",
+      "wong_ireng": "1523316443427504148",
+      "female": "1523317155289104454"
+    },
+    "rulesChannelId": "1564118870980304918",
+    "rulesContentChannelId": "1564118870980304918",
+    "rulesContentMessageId": "1564172534201458731",
+    "rulesAgreementMessageId": "1564172539729543210",
+    "rulesMessageId": "1564172539729543210",
+    "rolesMessageId": "1564125368154193922",
+    "lockedCategoryIds": [
+      "1564119017025699911",
+      "1564118935215808612",
+      "1564118973979562105"
+    ],
+    "legacyNoticeMessageId": "1564125362479439973",
+    "guildId": "1478737637467750580",
+    "updatedAt": "2026-10-26T07:23:15.192Z"
+  }
+}

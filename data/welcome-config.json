@@ -1,0 +1,9 @@
+{
+  "guild-welcome-test-123": {
+    "enabled": true,
+    "welcomeChannelId": "welcome-ch-111",
+    "goodbyeChannelId": "goodbye-ch-222",
+    "guildId": "guild-welcome-test-123",
+    "updatedAt": "2026-10-26T06:57:18.654Z"
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "test-guild-998877": {
+    "enabled": true,
+    "categoryId": "cat-123456",
+    "categoryName": "📊 SERVER STATS",
+    "channels": {
+      "members": "ch-mem-1",
+      "humans": "ch-hum-2",
+      "bots": "ch-bot-3",
+      "inVoice": "ch-vce-4"
+    },
+    "guildId": "test-guild-998877",
+    "updatedAt": "2026-10-26T06:57:21.435Z"
+  },
+  "1478737637467750580": {
+    "enabled": true,
+    "categoryId": "1564118897316208651",
+    "channels": {
+      "members": "1564118903930617956",
+      "bots": "1564118918078136373",
+      "inVoice": "1564118924981698682"
+    },
+    "guildId": "1478737637467750580",
+    "updatedAt": "2026-10-26T08:10:57.213Z",
+    "lastStats": {
+      "totalMembers": 28,
+      "humans": 17,
+      "bots": 11,
+      "inVoice": 1
+    },
+    "lastUpdated": 1793002257211
+  },
+  "guild-ghost-check-999": {
+    "enabled": true,
+    "categoryId": "ghost-cat-888",
+    "channels": {
+      "members": "ghost-ch-777"
+    },
+    "guildId": "guild-ghost-check-999",
+    "updatedAt": "2026-10-26T06:57:20.757Z"
+  },
+  "guild-reconcile-no-events-1": {
+    "enabled": true,
+    "categoryId": "new-ch-📊 SERVER STATS",
+    "channels": {
+      "members": "new-ch-👥・members-0",
+      "humans": "new-ch-👥・members-0",
+      "bots": "new-ch-🤖・bots-0",
+      "inVoice": "new-ch-🎙️・in-voice-0"
+    },
+    "guildId": "guild-reconcile-no-events-1",
+    "updatedAt": "2026-10-26T06:44:50.091Z"
+  },
+  "guild-reconcile-keep-existing-2": {
+    "enabled": true,
+    "categoryId": "new-ch-📊 SERVER STATS",
+    "channels": {
+      "members": "new-ch-👥・members-0",
+      "humans": "new-ch-👥・members-0",
+      "bots": "new-ch-🤖・bots-0",
+      "inVoice": "new-ch-🎙️・in-voice-0"
+    },
+    "guildId": "guild-reconcile-keep-existing-2",
+    "updatedAt": "2026-10-26T06:45:09.965Z"
+  }
+}

@@ -1,0 +1,145 @@
+{
+  "name": "Custom Server Template",
+  "emoji": "🛠️",
+  "description": "Template fleksibel yang dapat kamu edit sesuai kebutuhan struktur server impianmu.",
+  "roles": [
+    {
+      "name": "Owner",
+      "color": "#F1C40F",
+      "hoist": true,
+      "mentionable": false,
+      "description": "Role simbolis/kehormatan untuk pemilik server."
+    },
+    {
+      "name": "Administrator",
+      "color": "#E74C3C",
+      "hoist": true,
+      "mentionable": false,
+      "description": "Pengelola teknis dengan akses penuh ke pengaturan server."
+    },
+    {
+      "name": "Moderator",
+      "color": "#3498DB",
+      "hoist": true,
+      "mentionable": false,
+      "description": "Petugas keamanan dan moderasi komunitas."
+    },
+    {
+      "name": "VIP",
+      "color": "#9B59B6",
+      "hoist": true,
+      "mentionable": false,
+      "description": "Member istimewa atau donatur server."
+    },
+    {
+      "name": "Active Member",
+      "color": "#2ECC71",
+      "hoist": true,
+      "mentionable": false,
+      "description": "Member aktif komunitas."
+    },
+    {
+      "name": "Member",
+      "color": "#1ABC9C",
+      "hoist": false,
+      "mentionable": false,
+      "description": "Anggota reguler server."
+    },
+    {
+      "name": "Muted",
+      "color": "#7F8C8D",
+      "hoist": false,
+      "mentionable": false,
+      "description": "Role pembatasan sementara untuk member melanggar aturan."
+    }
+  ],
+  "categories": [
+    {
+      "name": "📌 INFORMASI",
+      "preset": "READ_ONLY",
+      "channels": [
+        {
+          "name": "aturan",
+          "type": 0,
+          "topic": "Tata tertib dan peraturan komunitas.",
+          "preset": "READ_ONLY"
+        },
+        {
+          "name": "pengumuman",
+          "type": 0,
+          "topic": "Pengumuman dan kabar terbaru.",
+          "preset": "READ_ONLY"
+        },
+        {
+          "name": "panduan",
+          "type": 0,
+          "topic": "Panduan anggota baru.",
+          "preset": "READ_ONLY"
+        }
+      ]
+    },
+    {
+      "name": "💬 DISKUSI UMUM",
+      "preset": "PUBLIC_TEXT",
+      "channels": [
+        {
+          "name": "obrolan-santai",
+          "type": 0,
+          "topic": "Ruang ngobrol bebas dan ramah.",
+          "preset": "PUBLIC_TEXT"
+        },
+        {
+          "name": "media-dan-karya",
+          "type": 0,
+          "topic": "Bagi foto, video, dan kreasi menarik.",
+          "preset": "PUBLIC_TEXT"
+        },
+        {
+          "name": "perintah-bot",
+          "type": 0,
+          "topic": "Jalankan perintah bot di sini.",
+          "preset": "PUBLIC_TEXT"
+        }
+      ]
+    },
+    {
+      "name": "🔊 RUANG SUARA",
+      "preset": "PUBLIC_VOICE",
+      "channels": [
+        {
+          "name": "Lounge 1",
+          "type": 2,
+          "preset": "PUBLIC_VOICE"
+        },
+        {
+          "name": "Lounge 2",
+          "type": 2,
+          "preset": "PUBLIC_VOICE"
+        },
+        {
+          "name": "AFK",
+          "type": 2,
+          "preset": "AFK_VOICE"
+        }
+      ]
+    },
+    {
+      "name": "🛡️ PENGURUS",
+      "preset": "STAFF_ONLY",
+      "channels": [
+        {
+          "name": "staff-chat",
+          "type": 0,
+          "topic": "Koordinasi khusus tim pengurus.",
+          "preset": "STAFF_ONLY"
+        },
+        {
+          "name": "audit-log",
+          "type": 0,
+          "topic": "Log dan catatan penting moderasi.",
+          "preset": "STAFF_ONLY"
+        }
+      ]
+    }
+  ]
+}
