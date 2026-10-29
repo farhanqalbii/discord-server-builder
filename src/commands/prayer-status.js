@@ -15,32 +15,21 @@ const { getLocalDateParts, formatIndonesianDate } = require('../services/prayerS
 const { isSchedulerRunning } = require('../services/prayerScheduler');
 const logger = require('../utils/logger');
 
+const { AccessLevel } = require('../utils/rbac');
+
 const EMBED_COLOR = 0x1ABC9C;
 const WARNING_COLOR = 0xF39C12;
 const ERROR_COLOR = 0xE74C3C;
 
 module.exports = {
+  accessLevel: AccessLevel.MEMBER,
   data: new SlashCommandBuilder()
     .setName('prayer-status')
-    .setDescription('Tampilkan status konfigurasi fitur jadwal sholat dan pengingat otomatis.')
-    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+    .setDescription('Tampilkan status konfigurasi fitur jadwal sholat dan waktu sholat berikutnya.'),
 
   async execute(interaction) {
-    const { guild, member } = interaction;
+    const { guild } = interaction;
 
-    // 1. Validasi izin Administrator
-    const userCheck = validateUserPermission(member, guild);
-    if (!userCheck.isAllowed) {
-      return interaction.reply({
-        embeds: [
-          new EmbedBuilder()
-            .setColor(ERROR_COLOR)
-            .setTitle('❌ Akses Ditolak')
-            .setDescription(userCheck.reason)
-        ],
-        ephemeral: true
-      });
-    }
 
     const config = getGuildPrayerConfig(guild.id);
 

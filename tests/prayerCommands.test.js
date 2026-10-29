@@ -31,18 +31,19 @@ describe('Prayer Slash Commands & Interactions Tests', () => {
   });
 
   describe('1. Registrasi Command & Hak Akses Administrator', () => {
-    it('Seluruh command prayer harus terdaftar dengan hak akses Administrator', () => {
+    it('Command administratif prayer harus dibatasi untuk Administrator, sedangkan prayer-status untuk member', () => {
       assert.equal(prayerSetupCmd.data.name, 'prayer-setup');
       assert.equal(prayerSetupCmd.data.default_member_permissions, PermissionFlagsBits.Administrator.toString());
-
-      assert.equal(prayerStatusCmd.data.name, 'prayer-status');
-      assert.equal(prayerStatusCmd.data.default_member_permissions, PermissionFlagsBits.Administrator.toString());
 
       assert.equal(prayerRefreshCmd.data.name, 'prayer-refresh');
       assert.equal(prayerRefreshCmd.data.default_member_permissions, PermissionFlagsBits.Administrator.toString());
 
       assert.equal(prayerDisableCmd.data.name, 'prayer-disable');
       assert.equal(prayerDisableCmd.data.default_member_permissions, PermissionFlagsBits.Administrator.toString());
+
+      // prayer-status terbuka untuk semua member
+      assert.equal(prayerStatusCmd.data.name, 'prayer-status');
+      assert.equal(prayerStatusCmd.data.default_member_permissions, undefined);
     });
 
     it('Command /prayer-setup menolak pengguna tanpa izin Administrator', async () => {

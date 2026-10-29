@@ -57,6 +57,22 @@ module.exports = {
       });
     }
 
+    // 4. Middleware Pemeriksaan Hak Akses Terpusat (RBAC)
+    const { validateCommandAccess } = require('../utils/rbac');
+    const accessCheck = validateCommandAccess(interaction, command);
+    if (!accessCheck.isAllowed) {
+      logger.warn(`Akses ditolak: User ${interaction.user.tag} (ID: ${interaction.user.id}) mencoba menjalankan /${interaction.commandName} tanpa hak akses ${accessCheck.requiredLevel}`);
+      return interaction.reply({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(ERROR_COLOR)
+            .setTitle('❌ Akses Ditolak')
+            .setDescription(accessCheck.reason)
+        ],
+        ephemeral: true
+      });
+    }
+
     try {
       logger.info(`Menjalankan slash command /${interaction.commandName} oleh ${interaction.user.tag} di guild "${interaction.guild?.name || 'DM'}"`);
       await command.execute(interaction);
