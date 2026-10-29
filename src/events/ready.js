@@ -6,6 +6,7 @@
 const { Events, ActivityType } = require('discord.js');
 const { getAllActiveGuildStats } = require('../services/statsConfig');
 const { updateStatsChannels } = require('../services/statsService');
+const { startPrayerScheduler } = require('../services/prayerScheduler');
 const logger = require('../utils/logger');
 
 module.exports = {
@@ -58,5 +59,12 @@ module.exports = {
         }
       }
     }, FALLBACK_INTERVAL_MS);
+
+    // Inisialisasi Prayer Reminder Scheduler untuk seluruh server
+    try {
+      startPrayerScheduler(client);
+    } catch (prayerErr) {
+      logger.error('Gagal memulai prayer reminder scheduler:', prayerErr.message);
+    }
   }
 };

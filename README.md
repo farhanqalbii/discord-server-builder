@@ -96,6 +96,10 @@ Setelah memperoleh role akses `Member`, anggota dapat memilih role identitas di 
 | `/stats-setup` | Membuat kategori dan channel voice statistik dinamis | Administrator |
 | `/stats-refresh` | Memperbarui nama channel statistik secara manual & seketika | Administrator |
 | `/stats-disable` | Menonaktifkan pembaruan otomatis statistik dengan konfirmasi | Administrator |
+| `/prayer-setup` | Menyiapkan jadwal sholat & pengingat otomatis, atau mengganti daerah kapan saja | Administrator |
+| `/prayer-status` | Menampilkan status jadwal sholat, waktu sholat berikutnya, & scheduler (Read-Only) | Administrator |
+| `/prayer-refresh` | Memperbarui pesan embed jadwal sholat di channel menggunakan data terbaru | Administrator |
+| `/prayer-disable` | Menonaktifkan pengiriman pengingat waktu sholat otomatis dengan konfirmasi | Administrator |
 | `/kick` | Mengeluarkan anggota dengan validasi hierarki dan log moderasi | Admin / Moderator |
 | `/welcome-setup` | Mengonfigurasi channel welcome dan goodbye secara persisten | Administrator |
 | `/welcome-test` | Menguji tampilan pesan welcome dan goodbye secara aman | Administrator |

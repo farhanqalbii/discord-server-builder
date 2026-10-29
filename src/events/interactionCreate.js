@@ -26,7 +26,20 @@ module.exports = {
       return;
     }
 
-    // 2. Tangani Slash Command (Chat Input Command)
+    // 2. Tangani Autocomplete (Pencarian Dinamis untuk Opsi Slash Command)
+    if (interaction.isAutocomplete()) {
+      const command = interaction.client.commands.get(interaction.commandName);
+      if (command && typeof command.autocomplete === 'function') {
+        try {
+          await command.autocomplete(interaction);
+        } catch (autoErr) {
+          logger.error(`Error saat autocomplete /${interaction.commandName}:`, autoErr);
+        }
+      }
+      return;
+    }
+
+    // 3. Tangani Slash Command (Chat Input Command)
     if (!interaction.isChatInputCommand()) return;
 
     const command = interaction.client.commands.get(interaction.commandName);
