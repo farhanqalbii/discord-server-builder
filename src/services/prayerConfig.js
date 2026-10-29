@@ -86,7 +86,7 @@ function loadAllPrayerConfigs() {
 
 /**
  * Menyimpan seluruh konfigurasi prayer ke disk
- * @param {Record<string, object>} configs
+ * @param {Record<string, object>} configs 
  */
 function saveAllPrayerConfigs(configs) {
   ensureDirExists();
@@ -99,7 +99,7 @@ function saveAllPrayerConfigs(configs) {
 
 /**
  * Mengambil konfigurasi pengingat sholat untuk guild tertentu
- * @param {string} guildId
+ * @param {string} guildId 
  * @returns {object|null}
  */
 function getGuildPrayerConfig(guildId) {
@@ -115,8 +115,8 @@ function getGuildPrayerConfig(guildId) {
 
 /**
  * Menyimpan atau memperbarui konfigurasi pengingat sholat untuk guild tertentu
- * @param {string} guildId
- * @param {object} newConfig
+ * @param {string} guildId 
+ * @param {object} newConfig 
  * @returns {object}
  */
 function saveGuildPrayerConfig(guildId, newConfig) {
@@ -142,7 +142,7 @@ function saveGuildPrayerConfig(guildId, newConfig) {
 
 /**
  * Menghapus konfigurasi pengingat sholat untuk guild tertentu
- * @param {string} guildId
+ * @param {string} guildId 
  * @returns {boolean}
  */
 function deleteGuildPrayerConfig(guildId) {
@@ -179,7 +179,7 @@ function getAllActivePrayerConfigs() {
 
 /**
  * Mencatat bahwa waktu sholat tertentu telah dikirim pada tanggal lokal tertentu
- * @param {string} guildId
+ * @param {string} guildId 
  * @param {string} localDate - Format YYYY-MM-DD
  * @param {string} prayerKey - 'subuh' | 'dzuhur' | 'ashar' | 'maghrib' | 'isya'
  * @param {object} [metadata]
@@ -224,7 +224,7 @@ function recordPrayerSent(guildId, localDate, prayerKey, metadata = {}) {
 
 /**
  * Memeriksa apakah waktu sholat tertentu sudah pernah dikirim pada tanggal lokal tertentu
- * @param {string} guildId
+ * @param {string} guildId 
  * @param {string} localDate - Format YYYY-MM-DD
  * @param {string} prayerKey - 'subuh' | 'dzuhur' | 'ashar' | 'maghrib' | 'isya'
  * @returns {boolean}
@@ -240,8 +240,8 @@ function isPrayerSentToday(guildId, localDate, prayerKey) {
 /**
  * Menandai waktu-waktu sholat yang telah berlalu hari ini sebagai "handled / passed"
  * Digunakan saat setup pertama kali atau saat pergantian daerah agar tidak mengirimkan pengingat lama
- * @param {string} guildId
- * @param {string} localDate
+ * @param {string} guildId 
+ * @param {string} localDate 
  * @param {Record<string, string>} prayerTimes - e.g. { subuh: '04:15', dzuhur: '11:56', ... }
  * @param {string} currentLocalTime - e.g. '13:00'
  */

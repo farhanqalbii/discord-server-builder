@@ -179,6 +179,23 @@ module.exports = {
           .setFooter({ text: 'Discord Server Builder • Pembersihan Selesai' })
           .setTimestamp();
 
+        // Catat ke #moderation-logs
+        try {
+          const { logStaffActivity, LogColors } = require('../services/modLogService');
+          await logStaffActivity(guild, {
+            executor: interaction.user,
+            category: '🏗️ Server Builder',
+            action: 'Pembersihan Channel Template',
+            description: `Sebanyak ${result.deletedCount} channel yang dikeluarkan dari template resmi Friends & Hangout telah dihapus.`,
+            color: LogColors.WARNING,
+            fields: [
+              { name: '🗑️ Jumlah Dihapus', value: `${result.deletedCount} channel`, inline: true }
+            ]
+          });
+        } catch (logErr) {
+          logger.debug(`[ModLog] Gagal mencatat channel cleanup: ${logErr.message}`);
+        }
+
         return interaction.editReply({
           embeds: [resultEmbed],
           components: []

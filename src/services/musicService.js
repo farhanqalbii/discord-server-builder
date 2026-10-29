@@ -41,7 +41,7 @@ const EMBED_COLOR = 0x5865F2;
 
 /**
  * Format durasi detik ke format MM:SS atau HH:MM:SS
- * @param {number} seconds
+ * @param {number} seconds 
  * @returns {string}
  */
 function formatDuration(seconds) {
@@ -58,9 +58,9 @@ function formatDuration(seconds) {
 
 /**
  * Membuat visual progress bar durasi lagu
- * @param {number} currentMs
- * @param {number} totalSeconds
- * @param {number} size
+ * @param {number} currentMs 
+ * @param {number} totalSeconds 
+ * @param {number} size 
  * @returns {string}
  */
 function createProgressBar(currentMs, totalSeconds, size = 15) {
@@ -76,9 +76,9 @@ function createProgressBar(currentMs, totalSeconds, size = 15) {
 
 /**
  * Memeriksa apakah member memiliki hak kontrol sesi musik (Anti-Hijacking)
- * @param {object} session
- * @param {import('discord.js').GuildMember} member
- * @param {'pause'|'resume'|'skip'|'volume'|'stop'|'leave'} action
+ * @param {object} session 
+ * @param {import('discord.js').GuildMember} member 
+ * @param {'pause'|'resume'|'skip'|'volume'|'stop'|'leave'} action 
  * @returns {{ isAllowed: boolean, reason?: string }}
  */
 function validateSessionControl(session, member, action) {
@@ -150,8 +150,8 @@ function validateSessionControl(session, member, action) {
 
 /**
  * Mencari lagu berdasarkan query atau URL langsung
- * @param {string} query
- * @param {import('discord.js').GuildMember} requester
+ * @param {string} query 
+ * @param {import('discord.js').GuildMember} requester 
  * @returns {Promise<object>}
  */
 async function resolveTrack(query, requester) {
@@ -232,8 +232,8 @@ async function resolveTrack(query, requester) {
 
 /**
  * Memastikan koneksi voice channel siap digunakan
- * @param {import('discord.js').GuildMember} member
- * @param {import('discord.js').TextChannel} textChannel
+ * @param {import('discord.js').GuildMember} member 
+ * @param {import('discord.js').TextChannel} textChannel 
  * @returns {Promise<object>} session
  */
 async function ensureVoiceSession(member, textChannel) {
@@ -348,7 +348,7 @@ async function ensureVoiceSession(member, textChannel) {
 
 /**
  * Memutar lagu berikutnya dalam antrean
- * @param {string} guildId
+ * @param {string} guildId 
  */
 async function playNext(guildId) {
   const session = guildQueues.get(guildId);
@@ -427,9 +427,9 @@ async function playNext(guildId) {
 
 /**
  * Menambahkan lagu ke antrean dan memulai pemutaran jika idle
- * @param {import('discord.js').GuildMember} member
- * @param {import('discord.js').TextChannel} textChannel
- * @param {string} query
+ * @param {import('discord.js').GuildMember} member 
+ * @param {import('discord.js').TextChannel} textChannel 
+ * @param {string} query 
  * @returns {Promise<{ track: object, position: number, isPlayingNow: boolean }>}
  */
 async function enqueueTrack(member, textChannel, query) {
@@ -452,8 +452,8 @@ async function enqueueTrack(member, textChannel, query) {
 
 /**
  * Menjeda pemutaran musik
- * @param {string} guildId
- * @param {import('discord.js').GuildMember} member
+ * @param {string} guildId 
+ * @param {import('discord.js').GuildMember} member 
  * @returns {{ success: boolean, message?: string }}
  */
 function pauseTrack(guildId, member) {
@@ -475,8 +475,8 @@ function pauseTrack(guildId, member) {
 
 /**
  * Melanjutkan pemutaran musik
- * @param {string} guildId
- * @param {import('discord.js').GuildMember} member
+ * @param {string} guildId 
+ * @param {import('discord.js').GuildMember} member 
  * @returns {{ success: boolean, message?: string }}
  */
 function resumeTrack(guildId, member) {
@@ -498,8 +498,8 @@ function resumeTrack(guildId, member) {
 
 /**
  * Melewati lagu yang sedang diputar
- * @param {string} guildId
- * @param {import('discord.js').GuildMember} member
+ * @param {string} guildId 
+ * @param {import('discord.js').GuildMember} member 
  * @returns {{ success: boolean, skippedSong?: object, message?: string }}
  */
 function skipTrack(guildId, member) {
@@ -518,9 +518,9 @@ function skipTrack(guildId, member) {
 
 /**
  * Mengatur volume pemutaran musik
- * @param {string} guildId
- * @param {import('discord.js').GuildMember} member
- * @param {number} volume
+ * @param {string} guildId 
+ * @param {import('discord.js').GuildMember} member 
+ * @param {number} volume 
  * @returns {{ success: boolean, volume?: number, message?: string }}
  */
 function setTrackVolume(guildId, member, volume) {
@@ -540,8 +540,8 @@ function setTrackVolume(guildId, member, volume) {
 
 /**
  * Menghentikan musik dan mengosongkan antrean
- * @param {string} guildId
- * @param {import('discord.js').GuildMember} member
+ * @param {string} guildId 
+ * @param {import('discord.js').GuildMember} member 
  * @returns {{ success: boolean, message?: string }}
  */
 function stopPlayback(guildId, member) {
@@ -567,8 +567,8 @@ function stopPlayback(guildId, member) {
 
 /**
  * Keluar dari voice channel dan mereset seluruh sesi musik
- * @param {string} guildId
- * @param {import('discord.js').GuildMember} member
+ * @param {string} guildId 
+ * @param {import('discord.js').GuildMember} member 
  * @returns {{ success: boolean, message?: string }}
  */
 function leaveVoice(guildId, member) {
@@ -582,7 +582,7 @@ function leaveVoice(guildId, member) {
 
 /**
  * Mengambil informasi lagu yang sedang diputar
- * @param {string} guildId
+ * @param {string} guildId 
  * @returns {object|null}
  */
 function getNowPlaying(guildId) {
@@ -606,7 +606,7 @@ function getNowPlaying(guildId) {
 
 /**
  * Mengambil antrean lagu saat ini
- * @param {string} guildId
+ * @param {string} guildId 
  * @returns {{ currentSong: object|null, queue: Array<object>, sessionOwnerId: string, volume: number }|null}
  */
 function getQueue(guildId) {
@@ -624,7 +624,7 @@ function getQueue(guildId) {
 
 /**
  * Membersihkan resource dan menghancurkan koneksi audio
- * @param {string} guildId
+ * @param {string} guildId 
  */
 function cleanup(guildId) {
   const session = guildQueues.get(guildId);
@@ -647,8 +647,8 @@ function cleanup(guildId) {
 
 /**
  * Listener status voice channel untuk deteksi room kosong
- * @param {import('discord.js').VoiceState} oldState
- * @param {import('discord.js').VoiceState} newState
+ * @param {import('discord.js').VoiceState} oldState 
+ * @param {import('discord.js').VoiceState} newState 
  */
 function handleVoiceStateUpdate(oldState, newState) {
   const guild = newState.guild || oldState.guild;

@@ -63,7 +63,7 @@ function createOverviewEmbed() {
 
 /**
  * Membuat Embed Detail Perintah untuk Kategori Tertentu
- * @param {string} categoryId
+ * @param {string} categoryId 
  * @returns {EmbedBuilder}
  */
 function createCategoryEmbed(categoryId) {
@@ -101,8 +101,8 @@ function createCategoryEmbed(categoryId) {
 
 /**
  * Membuat ActionRow dengan Select Menu untuk navigasi 11 kategori
- * @param {string} [currentValue='overview']
- * @param {boolean} [disabled=false]
+ * @param {string} [currentValue='overview'] 
+ * @param {boolean} [disabled=false] 
  * @returns {ActionRowBuilder<StringSelectMenuBuilder>}
  */
 function createCategorySelectRow(currentValue = 'overview', disabled = false) {

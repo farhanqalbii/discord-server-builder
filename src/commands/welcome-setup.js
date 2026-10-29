@@ -137,6 +137,25 @@ module.exports = {
       .setFooter({ text: 'Tersimpan aman di konfigurasi persisten lokal' })
       .setTimestamp();
 
+    // Catat ke #moderation-logs
+    try {
+      const { logStaffActivity, LogColors } = require('../services/modLogService');
+      await logStaffActivity(guild, {
+        executor: interaction.user,
+        category: '👋 Welcome & Goodbye',
+        action: 'Konfigurasi Channel Welcome & Goodbye',
+        description: 'Administrator telah memperbarui pengaturan channel welcome dan goodbye otomatis.',
+        color: LogColors.SUCCESS,
+        fields: [
+          { name: '📢 Status', value: newConfig.enabled ? '🟢 Aktif' : '🔴 Nonaktif', inline: true },
+          { name: '📥 Channel Welcome', value: resolvedWelcome, inline: true },
+          { name: '📤 Channel Goodbye', value: resolvedGoodbye, inline: true }
+        ]
+      });
+    } catch (logErr) {
+      logger.debug(`[ModLog] Gagal mencatat welcome setup: ${logErr.message}`);
+    }
+
     await interaction.reply({ embeds: [embed], ephemeral: true });
   }
 };

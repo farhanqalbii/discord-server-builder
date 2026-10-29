@@ -71,6 +71,24 @@ module.exports = {
         .setFooter({ text: 'Gunakan /stats-refresh kapan saja untuk pembaruan instan' })
         .setTimestamp();
 
+      // Catat ke #moderation-logs
+      try {
+        const { logStaffActivity, LogColors } = require('../services/modLogService');
+        await logStaffActivity(guild, {
+          executor: interaction.user,
+          category: '📊 Statistik Server',
+          action: 'Konfigurasi Channel Statistik',
+          description: `Kategori dan channel counter statistik dinamis berhasil disiapkan untuk server ini.`,
+          color: LogColors.SUCCESS,
+          fields: [
+            { name: '🆕 Channel Baru Dibuat', value: `${result.createdCount} channel`, inline: true },
+            { name: '♻️ Channel Digunakan Kembali', value: `${result.reusedCount} channel`, inline: true }
+          ]
+        });
+      } catch (logErr) {
+        logger.debug(`[ModLog] Gagal mencatat stats setup: ${logErr.message}`);
+      }
+
       await interaction.editReply({ embeds: [embed] });
     } catch (err) {
       logger.error('Gagal menyiapkan channel stats:', err);

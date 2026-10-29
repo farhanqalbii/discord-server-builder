@@ -312,6 +312,25 @@ async function showTemplatePreviewAndConfirm(interaction, template, guild, isDir
 
         const resultEmbed = buildReconcileResultEmbed(report, template.name);
 
+        // Catat ke #moderation-logs
+        try {
+          const { logStaffActivity, LogColors } = require('../services/modLogService');
+          await logStaffActivity(guild, {
+            executor: interaction.user,
+            category: '🏗️ Server Builder',
+            action: 'Rekonsiliasi Server (Safe Reconcile)',
+            description: `Rekonsiliasi struktur server template **${template.name}** selesai diproses secara aman.`,
+            color: LogColors.SUCCESS,
+            fields: [
+              { name: '📋 Template', value: template.name, inline: true },
+              { name: '🆕 Channel Dibuat', value: `${report.createdChannels?.length || 0}`, inline: true },
+              { name: '♻️ Channel Digunakan', value: `${report.reusedChannels?.length || 0}`, inline: true }
+            ]
+          });
+        } catch (logErr) {
+          logger.debug(`[ModLog] Gagal mencatat reconcile: ${logErr.message}`);
+        }
+
         await btnInteraction.editReply({
           embeds: [resultEmbed],
           components: []
@@ -366,6 +385,25 @@ async function showTemplatePreviewAndConfirm(interaction, template, guild, isDir
         )
         .setFooter({ text: 'Discord Server Builder Bot' })
         .setTimestamp();
+
+      // Catat ke #moderation-logs
+      try {
+        const { logStaffActivity, LogColors } = require('../services/modLogService');
+        await logStaffActivity(guild, {
+          executor: interaction.user,
+          category: '🏗️ Server Builder',
+          action: 'Pembangunan Struktur Server',
+          description: `Pembangunan struktur server template **${template.name}** selesai diproses dalam ${durationSeconds} detik.`,
+          color: isCleanSuccess ? LogColors.SUCCESS : LogColors.WARNING,
+          fields: [
+            { name: '📋 Template', value: template.name, inline: true },
+            { name: '📁 Channel Dibuat', value: `${report.createdChannels.length}`, inline: true },
+            { name: '🏷️ Role Dibuat', value: `${report.createdRoles.length}`, inline: true }
+          ]
+        });
+      } catch (logErr) {
+        logger.debug(`[ModLog] Gagal mencatat build: ${logErr.message}`);
+      }
 
       await btnInteraction.editReply({
         embeds: [resultEmbed],

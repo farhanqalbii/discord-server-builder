@@ -321,6 +321,26 @@ module.exports = {
         .setFooter({ text: 'Discord Server Builder • Prayer Reminder' })
         .setTimestamp();
 
+      // Catat rekam jejak aktivitas staf ke channel #moderation-logs
+      try {
+        const { logStaffActivity, LogColors } = require('../services/modLogService');
+        await logStaffActivity(guild, {
+          executor: interaction.user,
+          category: '🕌 Prayer Reminder',
+          action: isRegionChange ? 'Ganti Kota/Kabupaten Jadwal Sholat' : 'Konfigurasi Jadwal Sholat',
+          description: `Administrator telah ${isRegionChange ? 'mengganti wilayah' : 'mengonfigurasi'} jadwal sholat resmi Kemenag RI untuk server ini.`,
+          color: LogColors.SUCCESS,
+          fields: [
+            { name: '📍 Wilayah', value: `${region.name}, ${region.province}`, inline: true },
+            { name: '🕒 Zona Waktu', value: `${region.tzAbbr} (UTC+${region.utcOffset})`, inline: true },
+            { name: '📢 Pengingat Otomatis', value: isEnabled ? '🟢 Aktif (5 Waktu)' : '🔴 Nonaktif', inline: true },
+            { name: '💬 Channel Jadwal', value: `<#${targetChannel.id}>`, inline: true }
+          ]
+        });
+      } catch (logErr) {
+        logger.debug(`[ModLog] Gagal mencatat setup sholat: ${logErr.message}`);
+      }
+
       return interaction.editReply({
         embeds: [resultEmbed],
         components: []

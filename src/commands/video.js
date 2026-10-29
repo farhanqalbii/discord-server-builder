@@ -49,7 +49,7 @@ const SUPPORTED_PLATFORMS = [
 
 /**
  * Validasi dan sanitasi URL video
- * @param {string} rawUrl
+ * @param {string} rawUrl 
  * @returns {{ isValid: boolean, error?: string, parsedUrl?: URL, platform?: object }}
  */
 function validateVideoUrl(rawUrl) {
@@ -105,8 +105,8 @@ function validateVideoUrl(rawUrl) {
 
 /**
  * Mengambil metadata publik (oEmbed) tanpa mengunduh video
- * @param {string} url
- * @param {object} platform
+ * @param {string} url 
+ * @param {object} platform 
  * @returns {Promise<{ title?: string, author?: string, thumbnail?: string }>}
  */
 async function fetchVideoMetadata(url, platform) {

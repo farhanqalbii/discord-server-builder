@@ -108,6 +108,20 @@ module.exports = {
         .setFooter({ text: 'Sinkronisasi berhasil' })
         .setTimestamp();
 
+      // Catat ke #moderation-logs
+      try {
+        const { logStaffActivity, LogColors } = require('../services/modLogService');
+        await logStaffActivity(guild, {
+          executor: interaction.user,
+          category: '🎭 Role Gate & Onboarding',
+          action: 'Pembaruan Panel Role Gate',
+          description: `Panel persetujuan aturan dan panel pemilihan role identitas dimuat ulang tanpa membuat duplikat pesan.`,
+          color: LogColors.DEFAULT
+        });
+      } catch (logErr) {
+        logger.debug(`[ModLog] Gagal mencatat role gate refresh: ${logErr.message}`);
+      }
+
       await interaction.editReply({ embeds: [embed] });
       logger.success(`Panel role gate di #${channel.name} berhasil diperbarui di "${guild.name}"`);
     } catch (err) {

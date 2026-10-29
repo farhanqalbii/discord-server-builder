@@ -361,6 +361,25 @@ module.exports = {
         .setFooter({ text: 'Konfigurasi tersimpan secara persisten' })
         .setTimestamp();
 
+      // Catat ke #moderation-logs
+      try {
+        const { logStaffActivity, LogColors } = require('../services/modLogService');
+        await logStaffActivity(guild, {
+          executor: interaction.user,
+          category: '🎭 Role Gate & Onboarding',
+          action: 'Konfigurasi Role Gate & Onboarding',
+          description: `Sistem verifikasi anggota dan pemilihan role identitas berhasil dikonfigurasi.`,
+          color: hasAccessIssue ? LogColors.WARNING : LogColors.SUCCESS,
+          fields: [
+            { name: '🔒 Kategori Terkunci', value: `${result.categoriesCount} kategori`, inline: true },
+            { name: '📜 Channel Aturan', value: `<#${result.rulesResult?.channelId || rulesChannel?.id}>`, inline: true },
+            { name: '🎭 Channel Role', value: `<#${result.channel.id}>`, inline: true }
+          ]
+        });
+      } catch (logErr) {
+        logger.debug(`[ModLog] Gagal mencatat role gate setup: ${logErr.message}`);
+      }
+
       await interaction.editReply({
         embeds: [successEmbed],
         components: []

@@ -359,7 +359,7 @@ const COMMAND_REGISTRY = {
 
 /**
  * Memeriksa apakah user adalah Bot Owner yang dikonfigurasi di environment
- * @param {string} userId
+ * @param {string} userId 
  * @returns {boolean}
  */
 function isConfiguredBotOwner(userId) {
@@ -371,8 +371,8 @@ function isConfiguredBotOwner(userId) {
 
 /**
  * Middleware terpusat untuk memvalidasi hak akses command sebelum dieksekusi
- * @param {import('discord.js').ChatInputCommandInteraction} interaction
- * @param {object} command
+ * @param {import('discord.js').ChatInputCommandInteraction} interaction 
+ * @param {object} command 
  * @returns {{ isAllowed: boolean, reason?: string, requiredLevel?: string }}
  */
 function validateCommandAccess(interaction, command) {
@@ -441,7 +441,7 @@ function validateCommandAccess(interaction, command) {
 
 /**
  * Mengambil metadata perintah berdasarkan nama
- * @param {string} commandName
+ * @param {string} commandName 
  * @returns {object|null}
  */
 function getCommandMetadata(commandName) {

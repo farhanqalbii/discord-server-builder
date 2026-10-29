@@ -39,8 +39,8 @@ function getMinuteDifference(targetTime, currentTime) {
 
 /**
  * Memeriksa waktu sholat dan pembaruan jadwal untuk satu guild tertentu
- * @param {import('discord.js').Client} client
- * @param {string} guildId
+ * @param {import('discord.js').Client} client 
+ * @param {string} guildId 
  * @returns {Promise<void>}
  */
 async function checkPrayerTimesForGuild(client, guildId) {
@@ -97,7 +97,7 @@ async function checkPrayerTimesForGuild(client, guildId) {
 
 /**
  * Menjalankan siklus pemeriksaan untuk seluruh guild yang mengaktifkan fitur prayer
- * @param {import('discord.js').Client} client
+ * @param {import('discord.js').Client} client 
  */
 async function runSchedulerCycle(client) {
   if (isChecking) return;
@@ -121,7 +121,7 @@ async function runSchedulerCycle(client) {
 
 /**
  * Memulai scheduler pengingat sholat (hanya satu interval yang aktif)
- * @param {import('discord.js').Client} client
+ * @param {import('discord.js').Client} client 
  * @param {number} [intervalMs]
  */
 function startPrayerScheduler(client, intervalMs = SCHEDULER_INTERVAL_MS) {

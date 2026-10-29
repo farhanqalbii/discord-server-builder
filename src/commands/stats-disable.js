@@ -104,6 +104,23 @@ module.exports = {
       if (btnInteraction.customId === 'confirm_disable_stats') {
         disableGuildStats(guild.id);
 
+        // Catat ke #moderation-logs
+        try {
+          const { logStaffActivity, LogColors } = require('../services/modLogService');
+          await logStaffActivity(guild, {
+            executor: interaction.user,
+            category: '📊 Statistik Server',
+            action: 'Nonaktifkan Pembaruan Statistik',
+            description: 'Pembaruan otomatis nama channel counter statistik dinonaktifkan oleh administrator.',
+            color: LogColors.WARNING,
+            fields: [
+              { name: '📢 Status Pembaruan', value: '🔴 Dinonaktifkan', inline: true }
+            ]
+          });
+        } catch (logErr) {
+          logger.debug(`[ModLog] Gagal mencatat disable stats: ${logErr.message}`);
+        }
+
         return btnInteraction.update({
           embeds: [
             new EmbedBuilder()

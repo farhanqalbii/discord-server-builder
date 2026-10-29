@@ -109,6 +109,24 @@ module.exports = {
       if (btnInteraction.customId === 'confirm_disable_prayer') {
         saveGuildPrayerConfig(guild.id, { enabled: false });
 
+        // Catat ke #moderation-logs
+        try {
+          const { logStaffActivity, LogColors } = require('../services/modLogService');
+          await logStaffActivity(guild, {
+            executor: interaction.user,
+            category: '🕌 Prayer Reminder',
+            action: 'Nonaktifkan Pengingat Sholat',
+            description: 'Pengiriman pesan pengingat waktu sholat otomatis telah dinonaktifkan oleh administrator.',
+            color: LogColors.WARNING,
+            fields: [
+              { name: '📍 Wilayah', value: config.regionName || '-', inline: true },
+              { name: '📢 Status Pengingat', value: '🔴 Dinonaktifkan', inline: true }
+            ]
+          });
+        } catch (logErr) {
+          logger.debug(`[ModLog] Gagal mencatat disable sholat: ${logErr.message}`);
+        }
+
         return btnInteraction.update({
           embeds: [
             new EmbedBuilder()

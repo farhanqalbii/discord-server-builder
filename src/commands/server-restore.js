@@ -240,6 +240,26 @@ async function showRestorePreviewAndConfirm(interaction, backupData, guild) {
         .setFooter({ text: 'Struktur server dipulihkan secara aman' })
         .setTimestamp();
 
+      // Catat ke #moderation-logs
+      try {
+        const { logStaffActivity, LogColors } = require('../services/modLogService');
+        await logStaffActivity(guild, {
+          executor: interaction.user,
+          category: '💾 Backup & Restore',
+          action: 'Restore Struktur Server',
+          description: 'Struktur server dipulihkan dari snapshot backup secara non-destruktif.',
+          color: restoreReport.errors.length > 0 ? LogColors.WARNING : LogColors.SUCCESS,
+          fields: [
+            { name: '🏷️ Role Dibuat', value: `${restoreReport.createdRoles.length}`, inline: true },
+            { name: '📁 Kategori Dibuat', value: `${restoreReport.createdCategories.length}`, inline: true },
+            { name: '💬 Channel Dibuat', value: `${restoreReport.createdChannels.length}`, inline: true },
+            { name: '⚠️ Kendala', value: `${restoreReport.errors.length}`, inline: true }
+          ]
+        });
+      } catch (logErr) {
+        logger.debug(`[ModLog] Gagal mencatat restore: ${logErr.message}`);
+      }
+
       await btnInteraction.editReply({
         embeds: [resultEmbed],
         components: []

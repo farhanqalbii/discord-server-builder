@@ -78,7 +78,7 @@ function ensureCacheDirExists() {
 
 /**
  * Menentukan timezone cadangan berdasarkan nama provinsi
- * @param {string} province
+ * @param {string} province 
  * @returns {{ tz: string, tzAbbr: string, utcOffset: number }}
  */
 function getFallbackTimezone(province) {
@@ -101,8 +101,8 @@ function getFallbackTimezone(province) {
 
 /**
  * Fetch HTTP dengan batas waktu (timeout)
- * @param {string} url
- * @param {number} [timeoutMs]
+ * @param {string} url 
+ * @param {number} [timeoutMs] 
  * @returns {Promise<Response>}
  */
 async function fetchWithTimeout(url, timeoutMs = REQUEST_TIMEOUT_MS) {
@@ -222,7 +222,7 @@ async function fetchIndonesianRegions(options = {}) {
 
 /**
  * Mencari kota/kabupaten berdasarkan query pengguna untuk autocomplete
- * @param {string} query
+ * @param {string} query 
  * @param {number} [limit=25] - Batas maksimal Discord autocomplete adalah 25
  * @returns {Promise<Array<{ name: string, value: string }>>}
  */
@@ -295,7 +295,7 @@ async function searchRegions(query = '', limit = 25) {
 
 /**
  * Mengambil metadata wilayah tertentu berdasarkan regionId
- * @param {string} regionId
+ * @param {string} regionId 
  * @returns {Promise<object|null>}
  */
 async function getRegionById(regionId) {
@@ -307,8 +307,8 @@ async function getRegionById(regionId) {
 /**
  * Mengambil jadwal sholat 1 tahun penuh dari Sajadah API untuk wilayah dan tahun tertentu.
  * Divalidasi format jam dan tanggalnya, lalu disimpan ke cache file per wilayah-tahun.
- * @param {string} regionId
- * @param {number} year
+ * @param {string} regionId 
+ * @param {number} year 
  * @param {object} [options]
  * @param {boolean} [options.forceRefresh]
  * @returns {Promise<object>}
@@ -450,7 +450,7 @@ async function fetchYearlyPrayerTimes(regionId, year, options = {}) {
 
 /**
  * Mengambil jadwal sholat untuk tanggal lokal tertentu (YYYY-MM-DD)
- * @param {string} regionId
+ * @param {string} regionId 
  * @param {string} localIsoDate - Format YYYY-MM-DD
  * @param {object} [options]
  * @returns {Promise<object>}
@@ -535,7 +535,7 @@ function getNextPrayer(times, currentLocalTime) {
 
 /**
  * Format selisih menit menjadi string ramah manusia (e.g. "1 jam 25 menit")
- * @param {number} minutes
+ * @param {number} minutes 
  * @returns {string}
  */
 function formatRemainingTime(minutes) {

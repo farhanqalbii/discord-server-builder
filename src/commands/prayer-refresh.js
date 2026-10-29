@@ -87,6 +87,24 @@ module.exports = {
         .setFooter({ text: 'Discord Server Builder • Prayer Refresh' })
         .setTimestamp();
 
+      // Catat ke #moderation-logs
+      try {
+        const { logStaffActivity, LogColors } = require('../services/modLogService');
+        await logStaffActivity(guild, {
+          executor: interaction.user,
+          category: '🕌 Prayer Reminder',
+          action: 'Pembaruan Jadwal Sholat Manual',
+          description: `Pesan embed jadwal sholat resmi di channel <#${config.channelId}> telah diperbarui secara manual.`,
+          color: LogColors.DEFAULT,
+          fields: [
+            { name: '📍 Wilayah', value: `${config.regionName} (${config.province})`, inline: true },
+            { name: '💬 Channel Jadwal', value: `<#${config.channelId}>`, inline: true }
+          ]
+        });
+      } catch (logErr) {
+        logger.debug(`[ModLog] Gagal mencatat refresh sholat: ${logErr.message}`);
+      }
+
       return interaction.editReply({ embeds: [embed] });
     } catch (err) {
       logger.error('Error saat mengeksekusi /prayer-refresh:', err);

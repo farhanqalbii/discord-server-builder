@@ -69,6 +69,25 @@ module.exports = {
         )
         .setTimestamp();
 
+      // Catat ke #moderation-logs
+      try {
+        const { logStaffActivity, LogColors } = require('../services/modLogService');
+        await logStaffActivity(guild, {
+          executor: interaction.user,
+          category: '📊 Statistik Server',
+          action: 'Pembaruan Statistik Manual',
+          description: `Nama channel statistik dinamis diperbarui secara manual oleh administrator.`,
+          color: LogColors.DEFAULT,
+          fields: [
+            { name: '👥 Total Member', value: `${stats.totalMembers}`, inline: true },
+            { name: '👤 Manusia', value: `${stats.humans}`, inline: true },
+            { name: '🤖 Bot', value: `${stats.bots}`, inline: true }
+          ]
+        });
+      } catch (logErr) {
+        logger.debug(`[ModLog] Gagal mencatat refresh stats: ${logErr.message}`);
+      }
+
       await interaction.editReply({ embeds: [embed] });
     } catch (err) {
       await interaction.editReply({

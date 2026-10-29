@@ -118,7 +118,7 @@ function formatIndonesianDate(date = new Date(), timeZone = 'Asia/Jakarta') {
 
 /**
  * Mencari channel jadwal sholat existing di guild
- * @param {import('discord.js').Guild} guild
+ * @param {import('discord.js').Guild} guild 
  * @param {string} [knownChannelId]
  * @returns {import('discord.js').TextChannel|null}
  */
@@ -154,7 +154,7 @@ function resolvePrayerChannel(guild, knownChannelId = null) {
 
 /**
  * Menemukan kategori yang sesuai untuk menempatkan channel jadwal sholat (prioritas: INFORMATION)
- * @param {import('discord.js').Guild} guild
+ * @param {import('discord.js').Guild} guild 
  * @returns {import('discord.js').CategoryChannel|null}
  */
 function resolveParentCategory(guild) {
@@ -180,7 +180,7 @@ function resolveParentCategory(guild) {
 
 /**
  * Membuat channel teks 🕌・jadwal-sholat dengan permission yang tepat
- * @param {import('discord.js').Guild} guild
+ * @param {import('discord.js').Guild} guild 
  * @param {object} [options]
  * @param {string} [options.reason]
  * @returns {Promise<import('discord.js').TextChannel>}
@@ -326,8 +326,8 @@ function buildDailyScheduleEmbed(scheduleData, localParts) {
  * Menerbitkan atau memperbarui pesan embed jadwal sholat di channel khusus.
  * Jika pesan lama masih ada, pesan tersebut diedit (tidak membuat pesan baru).
  * Jika pesan dihapus atau belum ada, baru mengirim pesan baru.
- * @param {import('discord.js').Guild} guild
- * @param {object} config
+ * @param {import('discord.js').Guild} guild 
+ * @param {object} config 
  * @returns {Promise<{ success: boolean, messageId: string, updated: boolean }>}
  */
 async function publishOrUpdateScheduleMessage(guild, config) {
@@ -385,8 +385,8 @@ async function publishOrUpdateScheduleMessage(guild, config) {
 
 /**
  * Mengirimkan pesan pengingat sholat ke channel yang dikonfigurasi
- * @param {import('discord.js').Guild} guild
- * @param {object} config
+ * @param {import('discord.js').Guild} guild 
+ * @param {object} config 
  * @param {string} prayerKey - 'subuh' | 'dzuhur' | 'ashar' | 'maghrib' | 'isya'
  * @param {string} prayerTime - e.g. '11:37'
  * @param {string} localIsoDate - e.g. '2026-10-27'

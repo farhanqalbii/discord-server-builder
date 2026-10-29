@@ -66,5 +66,15 @@ module.exports = {
     } catch (prayerErr) {
       logger.error('Gagal memulai prayer reminder scheduler:', prayerErr.message);
     }
+
+    // Inisialisasi header panduan di #moderation-logs untuk seluruh server jika channel masih kosong
+    try {
+      const { ensureModLogHeader } = require('../services/modLogService');
+      for (const guild of client.guilds.cache.values()) {
+        ensureModLogHeader(guild).catch(() => {});
+      }
+    } catch (modLogErr) {
+      logger.debug('Gagal inisialisasi header moderation logs:', modLogErr.message);
+    }
   }
 };

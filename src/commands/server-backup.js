@@ -149,6 +149,26 @@ module.exports = {
         .setFooter({ text: 'Backup tersimpan aman di server lokal bot' })
         .setTimestamp();
 
+      // Catat ke #moderation-logs
+      try {
+        const { logStaffActivity, LogColors } = require('../services/modLogService');
+        await logStaffActivity(guild, {
+          executor: interaction.user,
+          category: '💾 Backup & Restore',
+          action: 'Backup Struktur Server',
+          description: 'Snapshot struktur server (role, kategori, channel, permission) berhasil disimpan.',
+          color: LogColors.SUCCESS,
+          fields: [
+            { name: '📄 File', value: `\`${filename}\``, inline: false },
+            { name: '🏷️ Role', value: `${backupData.roles.length}`, inline: true },
+            { name: '📁 Kategori', value: `${backupData.categories.length}`, inline: true },
+            { name: '💬 Channel', value: `${totalChannelsInBackup}`, inline: true }
+          ]
+        });
+      } catch (logErr) {
+        logger.debug(`[ModLog] Gagal mencatat backup: ${logErr.message}`);
+      }
+
       await interaction.editReply({ embeds: [embed] });
     } catch (err) {
       logger.error('Gagal membuat backup server:', err);
