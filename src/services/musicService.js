@@ -14,7 +14,7 @@ const {
   getVoiceConnection
 } = require('@discordjs/voice');
 const { EmbedBuilder, PermissionFlagsBits } = require('discord.js');
-const { Ytdl } = require('@distube/ytdl-core');
+const { Ytdl, parseVideoId, chooseFormat, YtdlErrorCode } = require('@distube/ytdl-core');
 const logger = require('../utils/logger');
 const { isConfiguredBotOwner } = require('../utils/rbac');
 
@@ -41,7 +41,7 @@ const EMBED_COLOR = 0x5865F2;
 
 /**
  * Format durasi detik ke format MM:SS atau HH:MM:SS
- * @param {number} seconds 
+ * @param {number} seconds
  * @returns {string}
  */
 function formatDuration(seconds) {
@@ -58,9 +58,9 @@ function formatDuration(seconds) {
 
 /**
  * Membuat visual progress bar durasi lagu
- * @param {number} currentMs 
- * @param {number} totalSeconds 
- * @param {number} size 
+ * @param {number} currentMs
+ * @param {number} totalSeconds
+ * @param {number} size
  * @returns {string}
  */
 function createProgressBar(currentMs, totalSeconds, size = 15) {
@@ -76,9 +76,9 @@ function createProgressBar(currentMs, totalSeconds, size = 15) {
 
 /**
  * Memeriksa apakah member memiliki hak kontrol sesi musik (Anti-Hijacking)
- * @param {object} session 
- * @param {import('discord.js').GuildMember} member 
- * @param {'pause'|'resume'|'skip'|'volume'|'stop'|'leave'} action 
+ * @param {object} session
+ * @param {import('discord.js').GuildMember} member
+ * @param {'pause'|'resume'|'skip'|'volume'|'stop'|'leave'} action
  * @returns {{ isAllowed: boolean, reason?: string }}
  */
 function validateSessionControl(session, member, action) {
@@ -149,91 +149,304 @@ function validateSessionControl(session, member, action) {
 }
 
 /**
+ * Memeriksa apakah input merupakan URL YouTube yang valid
+ * Mendukung domain: youtube.com, www.youtube.com, m.youtube.com, music.youtube.com, youtu.be, www.youtu.be
+ * @param {string} input
+ * @returns {boolean}
+ */
+function isYouTubeUrl(input) {
+  if (typeof input !== 'string') return false;
+  const trimmed = input.trim();
+  if (!trimmed) return false;
+
+  const hasHttp = /^https?:\/\//i.test(trimmed);
+  const startsWithDomain = /^(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\b/i.test(trimmed);
+  if (!hasHttp && !startsWithDomain) {
+    return false;
+  }
+
+  try {
+    const toParse = hasHttp ? trimmed : `https://${trimmed}`;
+    const urlObj = new URL(toParse);
+    const host = urlObj.hostname.toLowerCase();
+    return (
+      host === 'youtu.be' ||
+      host === 'www.youtu.be' ||
+      host === 'youtube.com' ||
+      host.endsWith('.youtube.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Mengekstrak YouTube Video ID secara aman menggunakan parseVideoId dari @distube/ytdl-core
+ * Mengabaikan parameter tracking atau playlist tambahan (?si=..., &list=..., &start_radio=1)
+ * @param {string} input
+ * @returns {string|null}
+ */
+function extractYouTubeVideoId(input) {
+  if (typeof input !== 'string') return null;
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  try {
+    const id = parseVideoId(trimmed);
+    return (typeof id === 'string' && id.length > 0) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Mendeteksi apakah URL membawa parameter playlist atau radio (list=..., start_radio=...)
+ * @param {string} input
+ * @returns {boolean}
+ */
+function detectPlaylistOrRadio(input) {
+  if (typeof input !== 'string') return false;
+  const trimmed = input.trim();
+  try {
+    const toParse = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const urlObj = new URL(toParse);
+    return urlObj.searchParams.has('list') || urlObj.searchParams.has('start_radio');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Memetakan error dari YouTube / @distube/ytdl-core ke pesan ramah pengguna dalam Bahasa Indonesia
+ * Menghindari pesan generik dan menyamarkan informasi sensitif
+ * @param {Error|any} err
+ * @returns {string}
+ */
+function mapYtdlError(err) {
+  if (!err) return 'Terjadi kesalahan yang tidak diketahui saat memproses video YouTube.';
+
+  const code = (err.code || '').toUpperCase();
+  const msg = (err.message || '').toLowerCase();
+  const statusCode = err.status || err.statusCode;
+
+  if (code === YtdlErrorCode.INVALID_URL || msg.includes('invalid url') || msg.includes('video id')) {
+    return 'URL YouTube tidak valid atau ID video tidak ditemukan.';
+  }
+
+  if (code === YtdlErrorCode.NO_FORMAT || msg.includes('no format') || msg.includes('audio format') || msg.includes('format audio')) {
+    return 'Tidak ditemukan format audio yang kompatibel pada video ini.';
+  }
+
+  if (
+    code === YtdlErrorCode.NOT_FOUND ||
+    statusCode === 404 ||
+    msg.includes('not found') ||
+    msg.includes('unavailable') ||
+    msg.includes('video tidak ditemukan')
+  ) {
+    return 'Video YouTube tidak ditemukan atau sudah dihapus.';
+  }
+
+  if (code === YtdlErrorCode.PRIVATE || msg.includes('private') || msg.includes('privat')) {
+    return 'Video ini bersifat privat dan tidak dapat diakses.';
+  }
+
+  if (code === YtdlErrorCode.AGE_RESTRICTED || msg.includes('age restricted') || msg.includes('dibatasi usia')) {
+    return 'Video ini dibatasi usia dan memerlukan verifikasi login YouTube.';
+  }
+
+  if (
+    code === YtdlErrorCode.MEMBERS_ONLY ||
+    code === YtdlErrorCode.PREMIUM_ONLY ||
+    msg.includes('members-only') ||
+    msg.includes('premium')
+  ) {
+    return 'Video ini khusus untuk anggota saluran (members-only) atau YouTube Premium.';
+  }
+
+  if (code === YtdlErrorCode.REGION_BLOCKED || msg.includes('region') || msg.includes('wilayah') || msg.includes('country')) {
+    return 'Video ini dibatasi untuk wilayah geografis tertentu.';
+  }
+
+  if (
+    code === YtdlErrorCode.RATE_LIMITED ||
+    statusCode === 429 ||
+    msg.includes('429') ||
+    msg.includes('rate limit') ||
+    msg.includes('too many requests')
+  ) {
+    return 'Permintaan dibatasi oleh YouTube (HTTP 429 - Rate Limited). Silakan coba lagi beberapa saat lagi.';
+  }
+
+  if (code === YtdlErrorCode.NO_FORMAT || msg.includes('no format') || msg.includes('audio format')) {
+    return 'Tidak ditemukan format audio yang kompatibel pada video ini.';
+  }
+
+  if (
+    code === YtdlErrorCode.BOT_CHECK ||
+    code === YtdlErrorCode.PLAYER_SOLVE_FAILED ||
+    msg.includes('bot check') ||
+    msg.includes('sign in to confirm')
+  ) {
+    return 'YouTube mendeteksi bot check atau gagal memproses pemutar audio.';
+  }
+
+  if (
+    code === YtdlErrorCode.REQUEST_FAILED ||
+    msg.includes('fetch failed') ||
+    msg.includes('network') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout')
+  ) {
+    return 'Gagal menghubungi server YouTube karena gangguan koneksi jaringan.';
+  }
+
+  // Sanitasi pesan error agar tidak membocorkan credential, auth, atau token
+  const sanitizedMsg = err.message
+    ? err.message.replace(/([?&])(key|token|auth|cookie|sig)=[^&]+/gi, '$1$2=REDACTED')
+    : 'Terjadi gangguan ekstraksi video YouTube.';
+  return `Gagal memproses video YouTube: ${sanitizedMsg}`;
+}
+
+/**
  * Mencari lagu berdasarkan query atau URL langsung
- * @param {string} query 
- * @param {import('discord.js').GuildMember} requester 
+ * Memisahkan secara ketat resolusi direct YouTube URL dengan text search biasa.
+ * @param {string} query
+ * @param {import('discord.js').GuildMember} requester
+ * @param {object} [clientOverride] - Klien Ytdl opsional untuk pengujian mock
  * @returns {Promise<object>}
  */
-async function resolveTrack(query, requester) {
+async function resolveTrack(query, requester, clientOverride = null) {
+  if (!query || typeof query !== 'string') {
+    throw new Error('Query atau URL lagu harus berupa teks yang valid.');
+  }
+
   const trimmed = query.trim();
-  let trackInfo = null;
+  if (!trimmed) {
+    throw new Error('Query atau URL lagu tidak boleh kosong.');
+  }
 
-  // Cek apakah query berupa URL langsung
-  const isUrl = /^https?:\/\//i.test(trimmed);
+  const client = clientOverride || ytdlClient;
 
-  if (isUrl) {
+  // ==========================================
+  // JALUR A: Direct YouTube URL
+  // ==========================================
+  if (isYouTubeUrl(trimmed)) {
+    const videoId = extractYouTubeVideoId(trimmed);
+    if (!videoId) {
+      throw new Error('URL YouTube tidak valid atau tidak memiliki ID video yang dapat diputar.');
+    }
+
+    const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const hasPlaylistParams = detectPlaylistOrRadio(trimmed);
+
     try {
-      const parsedUrl = new URL(trimmed);
-      const hostname = parsedUrl.hostname.toLowerCase();
+      // Ambil metadata langsung menggunakan video ID yang telah dibersihkan
+      const info = await client.getInfo(videoId);
+      const details = info?.videoDetails;
 
-      // Tolak platform pihak ketiga yang memerlukan DRM atau akun eksklusif
-      if (hostname.includes('spotify.com') || hostname.includes('apple.com')) {
-        throw new Error(
-          'Tautan dari Spotify / Apple Music dilindungi DRM dan tidak dapat di-stream secara langsung. ' +
-          'Silakan ketik **judul lagu** secara langsung untuk diputar dari sumber resmi.'
-        );
+      if (!details || !details.title) {
+        throw new Error('Metadata video YouTube tidak lengkap atau tidak dapat dibaca.');
       }
 
-      // Resolusi URL YouTube langsung
-      const info = await ytdlClient.getInfo(trimmed);
-      const details = info.videoDetails;
+      // Validasi ketersediaan format audio yang kompatibel
+      if (Array.isArray(info.formats) && info.formats.length > 0) {
+        try {
+          chooseFormat(info.formats, { filter: (f) => Boolean(f.hasAudio) });
+        } catch {
+          const noFmtErr = new Error('Tidak ditemukan format audio yang kompatibel pada video ini.');
+          noFmtErr.code = YtdlErrorCode.NO_FORMAT;
+          throw noFmtErr;
+        }
+      }
 
-      trackInfo = {
+      const lengthSec = parseInt(details.lengthSeconds, 10) || 0;
+
+      return {
+        id: videoId,
         title: details.title,
-        url: details.video_url || trimmed,
-        duration: parseInt(details.lengthSeconds, 10) || 0,
-        durationFormatted: formatDuration(parseInt(details.lengthSeconds, 10) || 0),
+        url: canonicalUrl,
+        duration: lengthSec,
+        durationFormatted: formatDuration(lengthSec),
         thumbnail: details.thumbnails?.[details.thumbnails.length - 1]?.url || null,
         author: details.author?.name || 'Artis Tidak Diketahui',
         requesterId: requester.id,
-        requesterTag: requester.user.tag || requester.displayName,
-        addedAt: Date.now()
+        requesterTag: requester.user?.tag || requester.displayName || 'Pengguna',
+        addedAt: Date.now(),
+        playlistNote: hasPlaylistParams ? 'Memutar video utama (fitur pemutaran playlist belum didukung).' : null
       };
     } catch (err) {
-      if (err.message && err.message.includes('DRM')) throw err;
-      logger.warn(`Gagal parse URL langsung: ${trimmed}. Mencoba fallback search...`, err.message);
+      // PENTING: JANGAN PERNAH fallback ke text search untuk URL YouTube yang sudah dikenali!
+      const userMessage = mapYtdlError(err);
+      logger.warn(`[Music] Gagal resolusi direct YouTube URL (${videoId}): [${err.code || 'UNKNOWN'}] ${err.message}`);
+      throw new Error(userMessage);
     }
   }
 
-  // Jika bukan URL atau resolusi URL gagal, gunakan pencarian teks YouTube
-  if (!trackInfo) {
+  // ==========================================
+  // JALUR B: URL Non-YouTube (Spotify / Apple Music / Platform Lain)
+  // ==========================================
+  const isUrl = /^https?:\/\//i.test(trimmed);
+  if (isUrl) {
+    let hostname = '';
     try {
-      const searchResults = await ytdlClient.search(trimmed);
-      const items = searchResults?.items || (Array.isArray(searchResults) ? searchResults : []);
-
-      if (!items || items.length === 0) {
-        throw new Error(`Tidak ditemukan lagu yang cocok untuk pencarian: \`${trimmed}\``);
-      }
-
-      const topResult = items[0];
-      const videoUrl = topResult.url || `https://www.youtube.com/watch?v=${topResult.id}`;
-      const lengthSec = parseInt(topResult.lengthSeconds, 10) || 0;
-
-      trackInfo = {
-        title: topResult.title,
-        url: videoUrl,
-        duration: lengthSec,
-        durationFormatted: formatDuration(lengthSec),
-        thumbnail: topResult.thumbnails?.[topResult.thumbnails.length - 1]?.url || null,
-        author: topResult.author?.name || 'Artis',
-        requesterId: requester.id,
-        requesterTag: requester.user.tag || requester.displayName,
-        addedAt: Date.now()
-      };
-    } catch (err) {
-      if (err.message && err.message.includes('Tidak ditemukan lagu')) throw err;
-      logger.error('Error saat melakukan pencarian musik:', err);
-      throw new Error(`Gagal memuat lagu: ${err.message || 'Terjadi gangguan koneksi ke sumber audio.'}`);
+      hostname = new URL(trimmed).hostname.toLowerCase();
+    } catch {
+      hostname = '';
     }
+
+    if (hostname.includes('spotify.com') || hostname.includes('apple.com')) {
+      throw new Error(
+        'Tautan dari Spotify / Apple Music dilindungi DRM dan tidak dapat di-stream secara langsung. ' +
+        'Silakan ketik **judul lagu** secara langsung untuk diputar dari sumber resmi.'
+      );
+    }
+
+    // URL platform lain yang tidak didukung: jangan pernah dikirim ke text search!
+    throw new Error(
+      'Tautan dari platform ini belum didukung. Harap gunakan URL resmi YouTube (youtube.com / youtu.be) atau ketik judul lagu.'
+    );
   }
 
-  return trackInfo;
+  // ==========================================
+  // JALUR C: Text Search (Judul Lagu / Nama Artis)
+  // ==========================================
+  try {
+    const searchResults = await client.search(trimmed);
+    const items = searchResults?.items || (Array.isArray(searchResults) ? searchResults : []);
+
+    if (!items || items.length === 0) {
+      throw new Error(`Tidak ditemukan lagu yang cocok untuk pencarian: \`${trimmed}\``);
+    }
+
+    const topResult = items[0];
+    const videoUrl = topResult.url || `https://www.youtube.com/watch?v=${topResult.id}`;
+    const lengthSec = parseInt(topResult.lengthSeconds, 10) || 0;
+
+    return {
+      id: topResult.id || null,
+      title: topResult.title,
+      url: videoUrl,
+      duration: lengthSec,
+      durationFormatted: formatDuration(lengthSec),
+      thumbnail: topResult.thumbnails?.[topResult.thumbnails.length - 1]?.url || null,
+      author: topResult.author?.name || 'Artis',
+      requesterId: requester.id,
+      requesterTag: requester.user?.tag || requester.displayName || 'Pengguna',
+      addedAt: Date.now(),
+      playlistNote: null
+    };
+  } catch (err) {
+    if (err.message && err.message.includes('Tidak ditemukan lagu')) throw err;
+    logger.error(`[Music] Error saat melakukan pencarian musik "${trimmed}":`, err.message);
+    throw new Error(`Gagal memuat lagu: ${err.message || 'Terjadi gangguan koneksi ke sumber audio.'}`);
+  }
 }
 
 /**
  * Memastikan koneksi voice channel siap digunakan
- * @param {import('discord.js').GuildMember} member 
- * @param {import('discord.js').TextChannel} textChannel 
+ * @param {import('discord.js').GuildMember} member
+ * @param {import('discord.js').TextChannel} textChannel
  * @returns {Promise<object>} session
  */
 async function ensureVoiceSession(member, textChannel) {
@@ -348,7 +561,7 @@ async function ensureVoiceSession(member, textChannel) {
 
 /**
  * Memutar lagu berikutnya dalam antrean
- * @param {string} guildId 
+ * @param {string} guildId
  */
 async function playNext(guildId) {
   const session = guildQueues.get(guildId);
@@ -388,10 +601,17 @@ async function playNext(guildId) {
   try {
     // Buat stream audio m4a/opus efisien dari YouTube
     const stream = await ytdlClient.download(song.url, {
-      filter: 'audioonly',
+      filter: (format) => Boolean(format.hasAudio),
       quality: 'lowestaudio',
       highWaterMark: 1 << 20
     });
+
+    // Tangani event error stream secara aman
+    if (typeof stream.on === 'function') {
+      stream.on('error', (streamErr) => {
+        logger.error(`[Music] Audio stream error saat memutar "${song.title}":`, streamErr.message);
+      });
+    }
 
     const resource = createAudioResource(stream, {
       inlineVolume: true
@@ -417,7 +637,8 @@ async function playNext(guildId) {
       // Broadcast non-blocking
     }
   } catch (err) {
-    logger.error(`[Music] Gagal memutar track "${song.title}":`, err);
+    const errorMsg = mapYtdlError(err);
+    logger.error(`[Music] Gagal memutar track "${song.title}":`, errorMsg, err.message);
     session.currentSong = null;
     session.currentResource = null;
     // Coba lagu berikutnya
@@ -427,9 +648,9 @@ async function playNext(guildId) {
 
 /**
  * Menambahkan lagu ke antrean dan memulai pemutaran jika idle
- * @param {import('discord.js').GuildMember} member 
- * @param {import('discord.js').TextChannel} textChannel 
- * @param {string} query 
+ * @param {import('discord.js').GuildMember} member
+ * @param {import('discord.js').TextChannel} textChannel
+ * @param {string} query
  * @returns {Promise<{ track: object, position: number, isPlayingNow: boolean }>}
  */
 async function enqueueTrack(member, textChannel, query) {
@@ -452,8 +673,8 @@ async function enqueueTrack(member, textChannel, query) {
 
 /**
  * Menjeda pemutaran musik
- * @param {string} guildId 
- * @param {import('discord.js').GuildMember} member 
+ * @param {string} guildId
+ * @param {import('discord.js').GuildMember} member
  * @returns {{ success: boolean, message?: string }}
  */
 function pauseTrack(guildId, member) {
@@ -475,8 +696,8 @@ function pauseTrack(guildId, member) {
 
 /**
  * Melanjutkan pemutaran musik
- * @param {string} guildId 
- * @param {import('discord.js').GuildMember} member 
+ * @param {string} guildId
+ * @param {import('discord.js').GuildMember} member
  * @returns {{ success: boolean, message?: string }}
  */
 function resumeTrack(guildId, member) {
@@ -498,8 +719,8 @@ function resumeTrack(guildId, member) {
 
 /**
  * Melewati lagu yang sedang diputar
- * @param {string} guildId 
- * @param {import('discord.js').GuildMember} member 
+ * @param {string} guildId
+ * @param {import('discord.js').GuildMember} member
  * @returns {{ success: boolean, skippedSong?: object, message?: string }}
  */
 function skipTrack(guildId, member) {
@@ -518,9 +739,9 @@ function skipTrack(guildId, member) {
 
 /**
  * Mengatur volume pemutaran musik
- * @param {string} guildId 
- * @param {import('discord.js').GuildMember} member 
- * @param {number} volume 
+ * @param {string} guildId
+ * @param {import('discord.js').GuildMember} member
+ * @param {number} volume
  * @returns {{ success: boolean, volume?: number, message?: string }}
  */
 function setTrackVolume(guildId, member, volume) {
@@ -540,8 +761,8 @@ function setTrackVolume(guildId, member, volume) {
 
 /**
  * Menghentikan musik dan mengosongkan antrean
- * @param {string} guildId 
- * @param {import('discord.js').GuildMember} member 
+ * @param {string} guildId
+ * @param {import('discord.js').GuildMember} member
  * @returns {{ success: boolean, message?: string }}
  */
 function stopPlayback(guildId, member) {
@@ -567,8 +788,8 @@ function stopPlayback(guildId, member) {
 
 /**
  * Keluar dari voice channel dan mereset seluruh sesi musik
- * @param {string} guildId 
- * @param {import('discord.js').GuildMember} member 
+ * @param {string} guildId
+ * @param {import('discord.js').GuildMember} member
  * @returns {{ success: boolean, message?: string }}
  */
 function leaveVoice(guildId, member) {
@@ -582,7 +803,7 @@ function leaveVoice(guildId, member) {
 
 /**
  * Mengambil informasi lagu yang sedang diputar
- * @param {string} guildId 
+ * @param {string} guildId
  * @returns {object|null}
  */
 function getNowPlaying(guildId) {
@@ -606,7 +827,7 @@ function getNowPlaying(guildId) {
 
 /**
  * Mengambil antrean lagu saat ini
- * @param {string} guildId 
+ * @param {string} guildId
  * @returns {{ currentSong: object|null, queue: Array<object>, sessionOwnerId: string, volume: number }|null}
  */
 function getQueue(guildId) {
@@ -624,7 +845,7 @@ function getQueue(guildId) {
 
 /**
  * Membersihkan resource dan menghancurkan koneksi audio
- * @param {string} guildId 
+ * @param {string} guildId
  */
 function cleanup(guildId) {
   const session = guildQueues.get(guildId);
@@ -647,8 +868,8 @@ function cleanup(guildId) {
 
 /**
  * Listener status voice channel untuk deteksi room kosong
- * @param {import('discord.js').VoiceState} oldState 
- * @param {import('discord.js').VoiceState} newState 
+ * @param {import('discord.js').VoiceState} oldState
+ * @param {import('discord.js').VoiceState} newState
  */
 function handleVoiceStateUpdate(oldState, newState) {
   const guild = newState.guild || oldState.guild;
@@ -702,6 +923,10 @@ module.exports = {
   formatDuration,
   createProgressBar,
   validateSessionControl,
+  isYouTubeUrl,
+  extractYouTubeVideoId,
+  detectPlaylistOrRadio,
+  mapYtdlError,
   resolveTrack,
   ensureVoiceSession,
   enqueueTrack,
@@ -715,5 +940,6 @@ module.exports = {
   getQueue,
   cleanup,
   handleVoiceStateUpdate,
-  guildQueues
+  guildQueues,
+  ytdlClient
 };

@@ -41,10 +41,14 @@ module.exports = {
       const result = await enqueueTrack(interaction.member, interaction.channel, query);
       const { track, position, isPlayingNow } = result;
 
+      const embedDescription = track.playlistNote
+        ? `[${track.title}](${track.url})\n\nℹ️ *${track.playlistNote}*`
+        : `[${track.title}](${track.url})`;
+
       const embed = new EmbedBuilder()
         .setColor(EMBED_COLOR)
         .setTitle(isPlayingNow ? '▶️ Sekarang Diputar' : '📥 Ditambahkan ke Antrean')
-        .setDescription(`[${track.title}](${track.url})`)
+        .setDescription(embedDescription)
         .addFields(
           { name: '👤 Artis / Uploader', value: track.author || 'Tidak Diketahui', inline: true },
           { name: '⏱️ Durasi', value: track.durationFormatted || '00:00', inline: true },
