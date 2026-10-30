@@ -281,6 +281,12 @@ const COMMAND_REGISTRY = {
     description: 'Pembersihan eksplisit channel yang dikeluarkan dari template dengan konfirmasi.',
     usage: '/channel-cleanup'
   },
+  'bot-commands-setup': {
+    category: CommandCategory.SERVER_BUILDER,
+    accessLevel: AccessLevel.ADMIN,
+    description: 'Menyiapkan channel privat #bot-commands di bawah kategori STAFF untuk command pengurus.',
+    usage: '/bot-commands-setup [staff_role:<@role>]'
+  },
 
   // 8. ROLE GATE & ONBOARDING
   'role-gate-setup': {
@@ -323,6 +329,18 @@ const COMMAND_REGISTRY = {
   },
 
   // 10. MODERASI
+  'report': {
+    category: CommandCategory.MODERATION,
+    accessLevel: AccessLevel.MEMBER,
+    description: 'Melaporkan anggota yang melanggar aturan secara privat kepada tim pengurus server.',
+    usage: '/report reported_user:<user> category:<kategori> description:<kronologi> [evidence_url:<url>]'
+  },
+  'report-setup': {
+    category: CommandCategory.MODERATION,
+    accessLevel: AccessLevel.ADMIN,
+    description: 'Mengonfigurasi channel privat penerima laporan anggota (#reports).',
+    usage: '/report-setup channel:<#channel>'
+  },
   'kick': {
     category: CommandCategory.MODERATION,
     accessLevel: AccessLevel.MODERATOR,

@@ -57,8 +57,37 @@ module.exports = {
       });
     }
 
-    // 4. Middleware Pemeriksaan Hak Akses Terpusat (RBAC)
-    const { validateCommandAccess } = require('../utils/rbac');
+    // 4. Pembatasan Eksekusi Command Staf ke Channel Privat (#bot-commands)
+    const { validateCommandAccess, AccessLevel, getCommandMetadata } = require('../utils/rbac');
+    const { getStaffCommandConfig } = require('../services/staffCommandConfig');
+
+    const meta = getCommandMetadata(interaction.commandName);
+    const accessLevel = command.accessLevel || meta?.accessLevel || AccessLevel.MEMBER;
+    const isStaffCommand = accessLevel === AccessLevel.ADMIN || accessLevel === AccessLevel.MODERATOR;
+
+    if (isStaffCommand && interaction.guild) {
+      const staffConfig = getStaffCommandConfig(interaction.guild.id);
+      if (staffConfig && staffConfig.channelId) {
+        const staffChannel = interaction.guild.channels.cache.get(staffConfig.channelId);
+        if (staffChannel && interaction.channelId !== staffConfig.channelId) {
+          logger.warn(`Akses command staf ditolak di luar channel pengurus: /${interaction.commandName} oleh ${interaction.user.tag} di #${interaction.channel?.name || interaction.channelId}`);
+          return interaction.reply({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(ERROR_COLOR)
+                .setTitle('🔒 Perintah Khusus Pengurus')
+                .setDescription(
+                  `Perintah administrasi dan moderasi \`/${interaction.commandName}\` hanya dapat dijalankan di channel khusus pengurus: <#${staffConfig.channelId}>.\n\n` +
+                  '*Kebijakan ini diterapkan agar aktivitas teknis staf tidak mengganggu percakapan umum anggota.*'
+                )
+            ],
+            ephemeral: true
+          });
+        }
+      }
+    }
+
+    // 5. Middleware Pemeriksaan Hak Akses Terpusat (RBAC)
     const accessCheck = validateCommandAccess(interaction, command);
     if (!accessCheck.isAllowed) {
       logger.warn(`Akses ditolak: User ${interaction.user.tag} (ID: ${interaction.user.id}) mencoba menjalankan /${interaction.commandName} tanpa hak akses ${accessCheck.requiredLevel}`);

@@ -24,9 +24,10 @@ const EMBED_COLOR = 0x5865F2;
 
 /**
  * Membuat Embed Ringkasan Utama (Overview)
+ * @param {import('discord.js').Guild} [guild]
  * @returns {EmbedBuilder}
  */
-function createOverviewEmbed() {
+function createOverviewEmbed(guild) {
   const grouped = getAllCommandsByCategory();
   const totalCommands = Object.keys(COMMAND_REGISTRY).length;
 
@@ -53,6 +54,31 @@ function createOverviewEmbed() {
       value: `${meta.description}`,
       inline: false
     });
+  }
+
+  // Petunjuk singkat status #bot-commands untuk Administrator
+  if (guild) {
+    try {
+      const { getStaffCommandConfig } = require('../services/staffCommandConfig');
+      const staffConfig = getStaffCommandConfig(guild.id);
+      const staffChannel = staffConfig?.channelId && guild.channels?.cache ? guild.channels.cache.get(staffConfig.channelId) : null;
+
+      if (!staffChannel) {
+        embed.addFields({
+          name: '💡 Tips Pengurus (Channel Khusus Command)',
+          value:
+            'Channel privat `#bot-commands` belum dikonfigurasi di server ini.\n' +
+            'Administrator disarankan menjalankan `/bot-commands-setup` untuk membatasi eksekusi perintah staf ke channel privat.',
+          inline: false
+        });
+      } else {
+        embed.addFields({
+          name: '🔒 Saluran Khusus Pengurus Aktif',
+          value: `Perintah staf dan administrasi dibatasi untuk dijalankan di <#${staffChannel.id}>.`,
+          inline: false
+        });
+      }
+    } catch {}
   }
 
   embed.setFooter({ text: 'Pilih kategori melalui menu dropdown di bawah untuk melihat detail perintah.' });
@@ -177,7 +203,7 @@ module.exports = {
     if (selectedCategory !== 'overview' && CategoryMeta[selectedCategory]) {
       initialEmbed = createCategoryEmbed(selectedCategory);
     } else {
-      initialEmbed = createOverviewEmbed();
+      initialEmbed = createOverviewEmbed(interaction.guild);
     }
 
     const initialRow = createCategorySelectRow(selectedCategory);
@@ -205,7 +231,7 @@ module.exports = {
 
       const picked = i.values[0];
       const newEmbed = picked === 'overview'
-        ? createOverviewEmbed()
+        ? createOverviewEmbed(interaction.guild)
         : createCategoryEmbed(picked);
 
       const newRow = createCategorySelectRow(picked);

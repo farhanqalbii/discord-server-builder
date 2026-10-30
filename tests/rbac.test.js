@@ -53,9 +53,9 @@ describe('RBAC & Access Control Matrix Tests', () => {
     }
   });
 
-  test('2. Seluruh 36 command project harus terdaftar di COMMAND_REGISTRY dengan kategori valid', () => {
+  test('2. Seluruh 39 command project harus terdaftar di COMMAND_REGISTRY dengan kategori valid', () => {
     const registryKeys = Object.keys(COMMAND_REGISTRY);
-    assert.equal(registryKeys.length, 36, 'Harus ada tepat 36 command di COMMAND_REGISTRY');
+    assert.equal(registryKeys.length, 39, 'Harus ada tepat 39 command di COMMAND_REGISTRY');
 
     for (const [name, meta] of Object.entries(COMMAND_REGISTRY)) {
       assert.ok(meta.category, `Command /${name} harus memiliki category`);
@@ -216,7 +216,7 @@ describe('RBAC & Access Control Matrix Tests', () => {
     assert.ok(check.reason.includes('di dalam server Discord'));
   });
 
-  test('9. getAllCommandsByCategory harus mengelompokkan seluruh 36 command ke 11 kategori tanpa duplikasi', () => {
+  test('9. getAllCommandsByCategory harus mengelompokkan seluruh 39 command ke 11 kategori tanpa duplikasi', () => {
     const grouped = getAllCommandsByCategory();
     let totalCount = 0;
 
@@ -225,6 +225,6 @@ describe('RBAC & Access Control Matrix Tests', () => {
       totalCount += grouped[catId].length;
     }
 
-    assert.equal(totalCount, 36, 'Jumlah seluruh command terkelompok harus persis 36');
+    assert.equal(totalCount, 39, 'Jumlah seluruh command terkelompok harus persis 39');
   });
 });

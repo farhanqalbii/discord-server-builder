@@ -154,6 +154,10 @@ module.exports = {
   resolveModLogChannel,
   ensureModLogHeader,
   logStaffActivity,
+  DEFAULT_LOG_COLOR,
+  SUCCESS_COLOR,
+  WARNING_COLOR,
+  DANGER_COLOR,
   LogColors: {
     DEFAULT: DEFAULT_LOG_COLOR,
     SUCCESS: SUCCESS_COLOR,
