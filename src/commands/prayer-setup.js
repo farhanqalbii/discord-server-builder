@@ -291,7 +291,9 @@ module.exports = {
         tzAbbr: region.tzAbbr,
         utcOffset: region.utcOffset,
         channelId: targetChannel.id,
-        notificationMode: 'normal'
+        notificationMode: 'normal',
+        fridayReminderEnabled: existingConfig?.fridayReminderEnabled !== undefined ? existingConfig.fridayReminderEnabled : true,
+        fridayReminderMinutesBefore: existingConfig?.fridayReminderMinutesBefore || 30
       });
 
       // Tandai waktu sholat yang telah lewat hari ini agar tidak terjadi pengingat duplikat

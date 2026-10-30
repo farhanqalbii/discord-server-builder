@@ -26,11 +26,14 @@ if (!envCheck.valid) {
 // GatewayIntentBits.Guilds: Manajemen struktur server
 // GatewayIntentBits.GuildMembers: Menghitung jumlah manusia dan bot secara akurat (Privileged Intent)
 // GatewayIntentBits.GuildVoiceStates: Melacak aktivitas anggota di voice room
+// GatewayIntentBits.GuildMessages & MessageContent: Memantau dan membaca konten pesan untuk deteksi link berbahaya (Privileged Intent)
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMembers,
-    GatewayIntentBits.GuildVoiceStates
+    GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent
   ]
 });
 

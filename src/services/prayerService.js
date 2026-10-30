@@ -78,6 +78,15 @@ function getLocalDateParts(date = new Date(), timeZone = 'Asia/Jakarta') {
     const parts = formatter.format(date).split(', ');
     const [year, month, day] = parts[0].split('-');
     const [hour, minute, second] = parts[1].split(':');
+
+    // Ambil nama hari dalam bahasa Inggris untuk deteksi hari Jumat
+    const dayFormatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: safeTz,
+      weekday: 'long'
+    });
+    const dayName = dayFormatter.format(date);
+    const isFriday = dayName.toLowerCase() === 'friday';
+
     return {
       isoDate: parts[0],
       year: parseInt(year, 10),
@@ -86,7 +95,9 @@ function getLocalDateParts(date = new Date(), timeZone = 'Asia/Jakarta') {
       timeStr: `${hour}:${minute}`,
       hour: parseInt(hour, 10),
       minute: parseInt(minute, 10),
-      second: parseInt(second, 10)
+      second: parseInt(second, 10),
+      dayName,
+      isFriday
     };
   } catch (err) {
     // Fallback jika timezone string tidak valid
@@ -118,7 +129,7 @@ function formatIndonesianDate(date = new Date(), timeZone = 'Asia/Jakarta') {
 
 /**
  * Mencari channel jadwal sholat existing di guild
- * @param {import('discord.js').Guild} guild 
+ * @param {import('discord.js').Guild} guild
  * @param {string} [knownChannelId]
  * @returns {import('discord.js').TextChannel|null}
  */
@@ -154,7 +165,7 @@ function resolvePrayerChannel(guild, knownChannelId = null) {
 
 /**
  * Menemukan kategori yang sesuai untuk menempatkan channel jadwal sholat (prioritas: INFORMATION)
- * @param {import('discord.js').Guild} guild 
+ * @param {import('discord.js').Guild} guild
  * @returns {import('discord.js').CategoryChannel|null}
  */
 function resolveParentCategory(guild) {
@@ -180,7 +191,7 @@ function resolveParentCategory(guild) {
 
 /**
  * Membuat channel teks 🕌・jadwal-sholat dengan permission yang tepat
- * @param {import('discord.js').Guild} guild 
+ * @param {import('discord.js').Guild} guild
  * @param {object} [options]
  * @param {string} [options.reason]
  * @returns {Promise<import('discord.js').TextChannel>}
@@ -326,8 +337,8 @@ function buildDailyScheduleEmbed(scheduleData, localParts) {
  * Menerbitkan atau memperbarui pesan embed jadwal sholat di channel khusus.
  * Jika pesan lama masih ada, pesan tersebut diedit (tidak membuat pesan baru).
  * Jika pesan dihapus atau belum ada, baru mengirim pesan baru.
- * @param {import('discord.js').Guild} guild 
- * @param {object} config 
+ * @param {import('discord.js').Guild} guild
+ * @param {object} config
  * @returns {Promise<{ success: boolean, messageId: string, updated: boolean }>}
  */
 async function publishOrUpdateScheduleMessage(guild, config) {
@@ -385,8 +396,8 @@ async function publishOrUpdateScheduleMessage(guild, config) {
 
 /**
  * Mengirimkan pesan pengingat sholat ke channel yang dikonfigurasi
- * @param {import('discord.js').Guild} guild 
- * @param {object} config 
+ * @param {import('discord.js').Guild} guild
+ * @param {object} config
  * @param {string} prayerKey - 'subuh' | 'dzuhur' | 'ashar' | 'maghrib' | 'isya'
  * @param {string} prayerTime - e.g. '11:37'
  * @param {string} localIsoDate - e.g. '2026-10-27'
@@ -446,6 +457,85 @@ async function sendPrayerReminder(guild, config, prayerKey, prayerTime, localIso
   }
 }
 
+/**
+ * Membangun Discord Embed khusus untuk pengingat persiapan salat Jumat
+ * @param {object} config
+ * @param {string} dzuhurTime - e.g. '11:45'
+ * @param {number} [minutesBefore=30]
+ * @returns {EmbedBuilder}
+ */
+function buildFridayPrayerReminderEmbed(config, dzuhurTime, minutesBefore = 30) {
+  const tzLabel = config.tzAbbr || (config.timezone ? config.timezone : 'WIB');
+
+  return new EmbedBuilder()
+    .setColor(0x1ABC9C) // Toska Islami yang elegan dan hangat
+    .setTitle('🕌 PERSIAPAN SALAT JUMAT')
+    .setDescription(
+      "Assalamu'alaikum warahmatullahi wabarakatuh.\n\n" +
+      'Waktu salat Jumat semakin dekat!\n\n' +
+      'Sekarang sudah waktunya mempersiapkan diri, berwudu, mengenakan pakaian terbaik, dan bersiap menuju masjid.\n\n' +
+      `⏰ **Waktu Dzuhur:** \`${dzuhurTime} ${tzLabel}\`\n` +
+      `🔔 **Pengingat:** ${minutesBefore} menit sebelum waktu Dzuhur\n\n` +
+      'Semoga Allah memudahkan ibadah kita hari ini. Aamiin.\n\n' +
+      'ℹ️ *Catatan: Waktu Dzuhur merupakan acuan jadwal setempat. Pelaksanaan khutbah atau salat berjamaah dapat mengikuti ketentuan masjid masing-masing.*'
+    )
+    .setFooter({ text: 'Pengingat Persiapan Salat Jumat • Discord Server Builder' })
+    .setTimestamp();
+}
+
+/**
+ * Mengirimkan pesan pengingat persiapan salat Jumat ke channel yang dikonfigurasi
+ * @param {import('discord.js').Guild} guild
+ * @param {object} config
+ * @param {string} dzuhurTime - e.g. '11:45'
+ * @param {string} localIsoDate - e.g. '2026-10-30'
+ * @param {number} [minutesBefore=30]
+ * @returns {Promise<boolean>}
+ */
+async function sendFridayPrayerReminder(guild, config, dzuhurTime, localIsoDate, minutesBefore = 30) {
+  if (!guild || !config || !config.channelId) return false;
+  if (config.enabled === false) return false;
+  if (config.fridayReminderEnabled === false) return false;
+
+  // Verifikasi apakah pengingat Jumat sudah pernah dikirim pada tanggal lokal ini
+  if (isPrayerSentToday(guild.id, localIsoDate, 'friday_preparation')) {
+    logger.debug(`[PRAYER] Pengingat persiapan Jumat sudah pernah dikirim hari ini (${localIsoDate}) untuk ${guild.name}. Dibatalkan.`);
+    return false;
+  }
+
+  let channel = guild.channels.cache.get(config.channelId);
+  if (!channel && typeof guild.channels.fetch === 'function') {
+    try {
+      channel = await guild.channels.fetch(config.channelId);
+    } catch {}
+  }
+
+  if (!channel) {
+    logger.warn(`[PRAYER] Gagal mengirim pengingat Jumat: channel ${config.channelId} tidak ditemukan di server "${guild.name}".`);
+    return false;
+  }
+
+  const embed = buildFridayPrayerReminderEmbed(config, dzuhurTime, minutesBefore);
+
+  try {
+    await channel.send({ embeds: [embed] });
+    logger.success(`[PRAYER] Pengingat persiapan salat Jumat (${minutesBefore}m sebelum Dzuhur ${dzuhurTime}) berhasil dikirim ke #${channel.name} (${guild.name})`);
+
+    // Catat secara persisten bahwa pengingat persiapan Jumat sudah terkirim hari ini
+    recordPrayerSent(guild.id, localIsoDate, 'friday_preparation', {
+      dzuhurTime,
+      minutesBefore,
+      regionId: config.regionId,
+      channelId: config.channelId
+    });
+
+    return true;
+  } catch (err) {
+    logger.error(`[PRAYER] Gagal mengirim pesan pengingat Jumat ke #${channel.name}:`, err.message);
+    return false;
+  }
+}
+
 module.exports = {
   PRAYER_CHANNEL_NAME,
   PRAYER_EMBED_COLOR,
@@ -457,5 +547,7 @@ module.exports = {
   createPrayerChannel,
   buildDailyScheduleEmbed,
   publishOrUpdateScheduleMessage,
-  sendPrayerReminder
+  sendPrayerReminder,
+  buildFridayPrayerReminderEmbed,
+  sendFridayPrayerReminder
 };

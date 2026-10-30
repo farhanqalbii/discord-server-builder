@@ -347,6 +347,12 @@ const COMMAND_REGISTRY = {
     description: 'Mengeluarkan anggota dari server dengan validasi hierarki role dan log moderasi.',
     usage: '/kick target:<@user> [alasan]'
   },
+  'link-guard-setup': {
+    category: CommandCategory.MODERATION,
+    accessLevel: AccessLevel.ADMIN,
+    description: 'Konfigurasi proteksi tautan berbahaya, kelola blocklist/allowlist domain, dan aturan moderasi.',
+    usage: '/link-guard-setup [subcommand]'
+  },
 
   // 11. BACKUP, RESTORE, & AUDIT
   'server-backup': {

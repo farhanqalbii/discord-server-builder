@@ -101,7 +101,8 @@ module.exports = {
           `• Zona Waktu: **${config.tzAbbr || 'WIB'}** (UTC+${config.utcOffset || 7}, \`${timezone}\`)\n\n` +
           '💬 **Channel & Pesan:**\n' +
           `• Channel Pengingat: ${channelStatus}\n` +
-          `• ID Pesan Jadwal: \`${config.scheduleMessageId || 'Belum ada pesan'}\`\n\n` +
+          `• ID Pesan Jadwal: \`${config.scheduleMessageId || 'Belum ada pesan'}\`\n` +
+          `• Pengingat Persiapan Jumat: **${config.fridayReminderEnabled !== false ? `🟢 Aktif (${config.fridayReminderMinutesBefore || 30} menit sebelum Dzuhur)` : '🔴 Nonaktif'}**\n\n` +
           '⏰ **Waktu Sholat Berikutnya:**\n' +
           `• ${nextPrayerText}\n` +
           `• Waktu Lokal Saat Ini: \`${localParts.timeStr} ${config.tzAbbr || 'WIB'}\` (${dateFormatted})\n\n` +

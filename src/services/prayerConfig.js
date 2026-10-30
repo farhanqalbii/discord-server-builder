@@ -269,6 +269,21 @@ function markPastPrayersAsHandled(guildId, localDate, prayerTimes, currentLocalT
       }
     }
 
+    // Tangani juga pengingat persiapan Jumat jika waktu 30 menit sebelum dzuhur sudah terlewati
+    if (prayerTimes.dzuhur) {
+      const [dH, dM] = prayerTimes.dzuhur.split(':').map(Number);
+      const [cH, cM] = currentLocalTime.split(':').map(Number);
+      const diffToDzuhur = (dH * 60 + dM) - (cH * 60 + cM);
+      // Jika diffToDzuhur <= 30 (misal sudah 15 menit sebelum dzuhur atau sudah lewat), tandai sudah berlalu
+      if (diffToDzuhur < 30) {
+        sentHistory[localDate]['friday_preparation'] = {
+          sentAt: new Date().toISOString(),
+          status: 'handled_past',
+          time: prayerTimes.dzuhur
+        };
+      }
+    }
+
     configs[guildId] = {
       ...existing,
       lastSentPrayerByDate: sentHistory,

@@ -10,7 +10,8 @@ const { getPrayerTimesForDate, getRegionById } = require('./prayerApiService');
 const {
   getLocalDateParts,
   publishOrUpdateScheduleMessage,
-  sendPrayerReminder
+  sendPrayerReminder,
+  sendFridayPrayerReminder
 } = require('./prayerService');
 const logger = require('../utils/logger');
 
@@ -75,7 +76,30 @@ async function checkPrayerTimesForGuild(client, guildId) {
     return;
   }
 
-  // 3. Evaluasi kelima waktu sholat
+  // 3. Evaluasi pengingat khusus persiapan salat Jumat (30 menit sebelum waktu Dzuhur pada hari Jumat)
+  const isFridayToday = Boolean(localParts.isFriday);
+  const isFridayReminderEnabled = config.fridayReminderEnabled !== false;
+  const minutesBefore = typeof config.fridayReminderMinutesBefore === 'number'
+    ? config.fridayReminderMinutesBefore
+    : 30;
+
+  if (isFridayToday && isFridayReminderEnabled && prayerTimes.dzuhur) {
+    // Selisih menit antara waktu Dzuhur dan waktu saat ini (dzuhur - current)
+    // Pengingat dikirim saat selisih waktu menuju Dzuhur <= minutesBefore (misal: <= 30 menit)
+    // dan belum melewati waktu Dzuhur itu sendiri (diffToDzuhur > 0)
+    // serta dalam batas toleransi (diffToDzuhur >= minutesBefore - GRACE_PERIOD_MINUTES)
+    const diffToDzuhur = getMinuteDifference(prayerTimes.dzuhur, currentTime);
+
+    if (diffToDzuhur <= minutesBefore && diffToDzuhur >= (minutesBefore - GRACE_PERIOD_MINUTES)) {
+      try {
+        await sendFridayPrayerReminder(guild, config, prayerTimes.dzuhur, todayDate, minutesBefore);
+      } catch (err) {
+        logger.error(`[SCHEDULER] Gagal mengirim pengingat persiapan Jumat untuk ${guild.name}:`, err.message);
+      }
+    }
+  }
+
+  // 4. Evaluasi kelima waktu sholat reguler
   for (const key of PRAYER_KEYS) {
     const pTime = prayerTimes[key];
     if (!pTime) continue;
