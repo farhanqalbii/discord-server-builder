@@ -34,3 +34,5 @@ data/prayer-config.json
 data/staff-command-config.json
 data/report-config.json
 data/link-guard-config.json
+data/recommendation-config.json
+data/recommendation-state.json

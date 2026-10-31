@@ -7,6 +7,7 @@ const { Events, ActivityType } = require('discord.js');
 const { getAllActiveGuildStats } = require('../services/statsConfig');
 const { updateStatsChannels } = require('../services/statsService');
 const { startPrayerScheduler } = require('../services/prayerScheduler');
+const { startRecommendationScheduler } = require('../services/recommendationScheduler');
 const logger = require('../utils/logger');
 
 module.exports = {
@@ -65,6 +66,13 @@ module.exports = {
       startPrayerScheduler(client);
     } catch (prayerErr) {
       logger.error('Gagal memulai prayer reminder scheduler:', prayerErr.message);
+    }
+
+    // Inisialisasi Autonomous Recommendation Assistant Scheduler untuk seluruh server
+    try {
+      startRecommendationScheduler(client);
+    } catch (recErr) {
+      logger.error('Gagal memulai recommendation scheduler:', recErr.message);
     }
 
     // Inisialisasi header panduan di #moderation-logs untuk seluruh server jika channel masih kosong

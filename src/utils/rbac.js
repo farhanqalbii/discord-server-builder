@@ -248,12 +248,18 @@ const COMMAND_REGISTRY = {
     usage: '/leave'
   },
 
-  // 6. VIDEO
+  // 6. VIDEO & REKOMENDASI
   'video': {
     category: CommandCategory.VIDEO,
     accessLevel: AccessLevel.MEMBER,
     description: 'Berbagi tautan video resmi dengan pratinjau embed dan integrasi pemutaran audio.',
     usage: '/video url:<url_video>'
+  },
+  'recommendation-setup': {
+    category: CommandCategory.VIDEO,
+    accessLevel: AccessLevel.ADMIN,
+    description: 'Konfigurasi sistem rekomendasi film, series, dan drakor otomatis tanpa kuota.',
+    usage: '/recommendation-setup [status|configure|enable|disable|test|settings]'
   },
 
   // 7. SETUP SERVER
