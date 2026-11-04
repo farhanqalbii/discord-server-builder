@@ -90,6 +90,10 @@ describe('Stage Setup Command & Category Stage Tests', () => {
   // Helper untuk membuat mock interaction
   function createMockInteraction(options = {}) {
     let replyPayload = null;
+    let isDeferred = false;
+    let isReplied = false;
+    let isEphemeral = false;
+
     return {
       guild: options.guild !== undefined ? options.guild : mockGuild,
       user: options.user || { id: 'admin-user-id', tag: 'Admin#0001' },
@@ -99,9 +103,23 @@ describe('Stage Setup Command & Category Stage Tests', () => {
           has: (perm) => perm === PermissionFlagsBits.Administrator
         }
       },
+      get deferred() { return isDeferred; },
+      get replied() { return isReplied; },
+      deferReply: async (deferOpts = {}) => {
+        isDeferred = true;
+        if (deferOpts?.ephemeral) isEphemeral = true;
+        return deferOpts;
+      },
+      editReply: async (payload) => {
+        isReplied = true;
+        replyPayload = isEphemeral ? { ...payload, ephemeral: true } : payload;
+        return replyPayload;
+      },
       reply: async (payload) => {
+        isReplied = true;
+        if (payload?.ephemeral) isEphemeral = true;
         replyPayload = payload;
-        return payload;
+        return replyPayload;
       },
       getReply: () => replyPayload
     };
@@ -432,5 +450,158 @@ describe('Stage Setup Command & Category Stage Tests', () => {
     assert.equal(stageSetupCmd.getChannelTypeName(ChannelType.GuildCategory), 'Kategori (GuildCategory)');
     assert.equal(stageSetupCmd.getChannelTypeName(ChannelType.GuildText), 'Text Channel (GuildText)');
     assert.ok(stageSetupCmd.getChannelTypeName(999).includes('999'));
+  });
+
+  test('16. Acknowledgement Life Cycle: Memastikan deferReply({ ephemeral: true }) dipanggil lebih dulu dan respon menggunakan editReply', async () => {
+    let deferCalled = false;
+    let deferOptions = null;
+    let editReplyCalled = false;
+    let replyAfterDeferCalled = false;
+
+    const testInteraction = {
+      guild: mockGuild,
+      user: { id: 'admin-user-id', tag: 'Admin#0001' },
+      member: {
+        id: 'admin-user-id',
+        permissions: {
+          has: (perm) => perm === PermissionFlagsBits.Administrator
+        }
+      },
+      deferred: false,
+      replied: false,
+      deferReply: async (opts) => {
+        deferCalled = true;
+        deferOptions = opts;
+        testInteraction.deferred = true;
+      },
+      editReply: async (payload) => {
+        if (!deferCalled) {
+          throw new Error('editReply dipanggil sebelum deferReply!');
+        }
+        editReplyCalled = true;
+        testInteraction.replied = true;
+        return payload;
+      },
+      reply: async () => {
+        if (deferCalled) {
+          replyAfterDeferCalled = true;
+          throw new Error('reply() tidak boleh dipanggil setelah deferReply!');
+        }
+      }
+    };
+
+    await stageSetupCmd.execute(testInteraction);
+
+    assert.equal(deferCalled, true, 'deferReply harus dipanggil');
+    assert.equal(deferOptions?.ephemeral, true, 'deferReply harus ephemeral');
+    assert.equal(editReplyCalled, true, 'editReply harus digunakan untuk menyampaikan hasil');
+    assert.equal(replyAfterDeferCalled, false, 'reply() tidak boleh dipanggil setelah deferReply');
+  });
+
+  test('17. Kegagalan logging staf (logStaffActivity) tidak menggagalkan command atau mengirim respons kedua', async () => {
+    const modLogService = require('../src/services/modLogService');
+    const originalLogStaffActivity = modLogService.logStaffActivity;
+
+    try {
+      // Simulasikan kegagalan logStaffActivity
+      modLogService.logStaffActivity = async () => {
+        throw new Error('Simulasi Discord API Error pada logging staf');
+      };
+
+      const interaction = createMockInteraction();
+      await stageSetupCmd.execute(interaction);
+
+      const reply = interaction.getReply();
+      assert.ok(reply, 'Command harus tetap sukses merespons meskipun log staf gagal');
+      assert.ok(reply.embeds[0].data.title.includes('Selesai'));
+    } finally {
+      modLogService.logStaffActivity = originalLogStaffActivity;
+    }
+  });
+
+  test('18. Central Error Handler (interactionCreate): Merespons dengan editReply jika deferred, followUp jika replied, dan abaikan jika 10062', async () => {
+    const interactionCreate = require('../src/events/interactionCreate');
+
+    // Case A: Deferred -> editReply
+    let editReplyCalled = false;
+    const deferredInteraction = {
+      isChatInputCommand: () => true,
+      isButton: () => false,
+      isAutocomplete: () => false,
+      commandName: 'error-cmd-1',
+      guild: mockGuild,
+      user: { id: 'admin-id', tag: 'Admin#0001' },
+      member: { id: 'admin-id', permissions: { has: () => true } },
+      client: {
+        commands: new Map([
+          ['error-cmd-1', {
+            data: { name: 'error-cmd-1' },
+            accessLevel: AccessLevel.MEMBER,
+            execute: async () => { throw new Error('Crash disengaja'); }
+          }]
+        ])
+      },
+      deferred: true,
+      replied: false,
+      editReply: async () => { editReplyCalled = true; }
+    };
+    await interactionCreate.execute(deferredInteraction);
+    assert.equal(editReplyCalled, true, 'Error handler harus membalas via editReply jika interaksi sudah deferred');
+
+    // Case B: Replied -> followUp
+    let followUpCalled = false;
+    const repliedInteraction = {
+      isChatInputCommand: () => true,
+      isButton: () => false,
+      isAutocomplete: () => false,
+      commandName: 'error-cmd-2',
+      guild: mockGuild,
+      user: { id: 'admin-id', tag: 'Admin#0001' },
+      member: { id: 'admin-id', permissions: { has: () => true } },
+      client: {
+        commands: new Map([
+          ['error-cmd-2', {
+            data: { name: 'error-cmd-2' },
+            accessLevel: AccessLevel.MEMBER,
+            execute: async () => { throw new Error('Crash kedua'); }
+          }]
+        ])
+      },
+      deferred: true,
+      replied: true,
+      followUp: async () => { followUpCalled = true; }
+    };
+    await interactionCreate.execute(repliedInteraction);
+    assert.equal(followUpCalled, true, 'Error handler harus membalas via followUp jika interaksi sudah replied');
+
+    // Case C: Error adalah 10062 Unknown Interaction -> tidak mengirim balasan lagi
+    let attemptedReplyOn10062 = false;
+    const expiredInteraction = {
+      isChatInputCommand: () => true,
+      isButton: () => false,
+      isAutocomplete: () => false,
+      commandName: 'error-cmd-3',
+      guild: mockGuild,
+      user: { id: 'admin-id', tag: 'Admin#0001' },
+      member: { id: 'admin-id', permissions: { has: () => true } },
+      client: {
+        commands: new Map([
+          ['error-cmd-3', {
+            data: { name: 'error-cmd-3' },
+            accessLevel: AccessLevel.MEMBER,
+            execute: async () => {
+              const err = new Error('Unknown interaction');
+              err.code = 10062;
+              throw err;
+            }
+          }]
+        ])
+      },
+      deferred: false,
+      replied: false,
+      reply: async () => { attemptedReplyOn10062 = true; }
+    };
+    await interactionCreate.execute(expiredInteraction);
+    assert.equal(attemptedReplyOn10062, false, 'Error handler tidak boleh mencoba reply jika error awal sudah 10062');
   });
 });

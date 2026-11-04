@@ -108,6 +108,16 @@ module.exports = {
     } catch (error) {
       logger.error(`Error saat mengeksekusi /${interaction.commandName}:`, error);
 
+      // Jika interaction token sudah kedaluwarsa (10062 Unknown interaction), hindari percobaan balasan ulang
+      const isInitialUnknown = error?.code === 10062 ||
+        error?.rawError?.code === 10062 ||
+        (typeof error?.message === 'string' && error.message.includes('Unknown interaction'));
+
+      if (isInitialUnknown) {
+        logger.warn(`Interaksi /${interaction.commandName} sudah kedaluwarsa di Discord (10062: Unknown interaction). Melewati percobaan balasan.`);
+        return;
+      }
+
       const errorEmbed = new EmbedBuilder()
         .setColor(ERROR_COLOR)
         .setTitle('❌ Terjadi Kesalahan')
@@ -118,13 +128,31 @@ module.exports = {
         );
 
       try {
-        if (interaction.replied || interaction.deferred) {
+        if (interaction.deferred && !interaction.replied) {
+          await interaction.editReply({ embeds: [errorEmbed] });
+        } else if (interaction.replied) {
           await interaction.followUp({ embeds: [errorEmbed], ephemeral: true });
         } else {
           await interaction.reply({ embeds: [errorEmbed], ephemeral: true });
         }
       } catch (replyError) {
-        logger.error('Gagal mengirim pesan error ke interaksi:', replyError.message);
+        const isUnknown = replyError?.code === 10062 ||
+          replyError?.rawError?.code === 10062 ||
+          (typeof replyError?.message === 'string' && replyError.message.includes('Unknown interaction'));
+        const isAlreadyReplied = replyError?.code === 40060 ||
+          replyError?.rawError?.code === 40060 ||
+          (typeof replyError?.message === 'string' && (
+            replyError.message.includes('already been acknowledged') ||
+            replyError.message.includes('Already replied')
+          ));
+
+        if (isUnknown) {
+          logger.warn(`Gagal mengirim pesan error untuk /${interaction.commandName}: Token interaksi sudah kedaluwarsa (DiscordAPIError 10062).`);
+        } else if (isAlreadyReplied) {
+          logger.warn(`Gagal mengirim pesan error untuk /${interaction.commandName}: Interaksi sudah pernah dibalas sebelumnya (DiscordAPIError 40060).`);
+        } else {
+          logger.error('Gagal mengirim pesan error ke interaksi:', replyError.message);
+        }
       }
     }
   }

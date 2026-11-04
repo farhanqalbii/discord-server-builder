@@ -274,17 +274,19 @@ module.exports = {
       });
     }
 
+    // Acknowledge interaksi segera (< 3 detik) sebelum proses asynchronous
+    await interaction.deferReply({ ephemeral: true });
+
     // 1. Validasi Hak Akses Pengguna (Administrator / Server Owner)
     const accessCheck = validateCommandAccess(interaction, module.exports);
     if (!accessCheck.isAllowed) {
-      return interaction.reply({
+      return interaction.editReply({
         embeds: [
           new EmbedBuilder()
             .setColor(DANGER_COLOR)
             .setTitle('❌ Akses Ditolak')
             .setDescription(accessCheck.reason || 'Perintah ini dikhususkan untuk Administrator atau Pemilik Server.')
-        ],
-        ephemeral: true
+        ]
       });
     }
 
@@ -292,7 +294,7 @@ module.exports = {
     const me = guild.members?.me;
     if (me && typeof me.permissions?.has === 'function') {
       if (!me.permissions.has(PermissionFlagsBits.ManageChannels)) {
-        return interaction.reply({
+        return interaction.editReply({
           embeds: [
             new EmbedBuilder()
               .setColor(DANGER_COLOR)
@@ -302,8 +304,7 @@ module.exports = {
                 'Pastikan role bot memiliki izin **Manage Channels** di pengaturan server.'
               )
               .setFooter({ text: 'Discord Server Builder • Keamanan Izin Bot' })
-          ],
-          ephemeral: true
+          ]
         });
       }
     }
@@ -316,7 +317,7 @@ module.exports = {
 
     if (!hasCommunity) {
       logger.warn(`[StageSetup] Percobaan /stage-setup di server non-komunitas: "${guild.name}" (ID: ${guild.id})`);
-      return interaction.reply({
+      return interaction.editReply({
         embeds: [
           new EmbedBuilder()
             .setColor(WARNING_COLOR)
@@ -331,8 +332,7 @@ module.exports = {
             )
             .setFooter({ text: 'Discord Server Builder • Keamanan Stage Channel' })
             .setTimestamp()
-        ],
-        ephemeral: true
+        ]
       });
     }
 
@@ -352,7 +352,7 @@ module.exports = {
     let existingStageCategory = stageCandidates.find(c => c.type === ChannelType.GuildCategory) || null;
 
     if (conflictingStage && !existingStageCategory) {
-      return interaction.reply({
+      return interaction.editReply({
         embeds: [
           new EmbedBuilder()
             .setColor(DANGER_COLOR)
@@ -362,8 +362,7 @@ module.exports = {
               'Sistem mematuhi aturan non-destruktif untuk tidak menghapus atau mengubah resource tersebut secara otomatis. Harap ubah nama atau rapikan saluran tersebut secara manual.'
             )
             .setFooter({ text: 'Discord Server Builder • Keamanan Non-Destruktif' })
-        ],
-        ephemeral: true
+        ]
       });
     }
 
@@ -382,7 +381,7 @@ module.exports = {
     if (externalDiskusi) {
       const parentCat = channelList.find(c => c.id === externalDiskusi.parentId);
       const parentName = parentCat ? parentCat.name : 'Root (Tanpa Kategori)';
-      return interaction.reply({
+      return interaction.editReply({
         embeds: [
           new EmbedBuilder()
             .setColor(DANGER_COLOR)
@@ -393,8 +392,7 @@ module.exports = {
               'Bot mematuhi aturan non-destruktif untuk tidak memindahkan, menghapus, atau mengubah channel yang sudah ada secara otomatis.'
             )
             .setFooter({ text: 'Discord Server Builder • Keamanan Non-Destruktif' })
-        ],
-        ephemeral: true
+        ]
       });
     }
 
@@ -402,7 +400,7 @@ module.exports = {
     if (existingStageCategory) {
       const internalDiskusi = diskusiCandidates.find(c => c.parentId === existingStageCategory.id);
       if (internalDiskusi && internalDiskusi.type !== ChannelType.GuildStageVoice) {
-        return interaction.reply({
+        return interaction.editReply({
           embeds: [
             new EmbedBuilder()
               .setColor(DANGER_COLOR)
@@ -412,8 +410,7 @@ module.exports = {
                 'Bot mematuhi aturan non-destruktif untuk tidak menghapus atau mengubah tipe channel secara otomatis.'
               )
               .setFooter({ text: 'Discord Server Builder • Keamanan Non-Destruktif' })
-          ],
-          ephemeral: true
+          ]
         });
       }
     }
@@ -448,15 +445,14 @@ module.exports = {
         logger.success(`[StageSetup] Kategori "${stageCategory.name}" berhasil dibuat di server "${guild.name}" (ID: ${guild.id})`);
       } catch (catErr) {
         logger.error(`[StageSetup] Gagal membuat kategori STAGE di server "${guild.name}":`, catErr.message);
-        return interaction.reply({
+        return interaction.editReply({
           embeds: [
             new EmbedBuilder()
               .setColor(DANGER_COLOR)
               .setTitle('❌ Gagal Membuat Kategori STAGE')
               .setDescription(`Terjadi kesalahan teknis saat membuat kategori **📢 STAGE**:\n**${catErr.message}**`)
               .setFooter({ text: 'Discord Server Builder • Stage Setup Engine' })
-          ],
-          ephemeral: true
+          ]
         });
       }
     }
@@ -482,7 +478,7 @@ module.exports = {
         logger.success(`[StageSetup] Stage Channel "#${stageChannel.name}" berhasil dibuat di server "${guild.name}" (ID: ${guild.id})`);
       } catch (chErr) {
         logger.error(`[StageSetup] Gagal membuat Stage Channel Diskusi di server "${guild.name}":`, chErr.message);
-        return interaction.reply({
+        return interaction.editReply({
           embeds: [
             new EmbedBuilder()
               .setColor(DANGER_COLOR)
@@ -493,19 +489,24 @@ module.exports = {
                 'Pastikan bot memiliki izin yang cukup dan server memenuhi seluruh persyaratan Discord.'
               )
               .setFooter({ text: 'Discord Server Builder • Stage Setup Engine' })
-          ],
-          ephemeral: true
+          ]
         });
       }
     }
 
-    // 8. Log Aktivitas Staf (Non-blocking)
-    await logStaffActivity(guild, {
-      executor: user,
-      action: '📢 Setup Stage Channel',
-      description: `Kategori **${stageCategory.name}** (${categoryAction}) dan Stage Channel **#${stageChannel.name}** (${channelAction}) telah disiapkan.`,
-      color: SUCCESS_COLOR
-    }).catch(() => {});
+    // 8. Log Aktivitas Staf (Non-blocking & Safe)
+    try {
+      await logStaffActivity(guild, {
+        executor: user,
+        action: '📢 Setup Stage Channel',
+        description: `Kategori **${stageCategory.name}** (${categoryAction}) dan Stage Channel **#${stageChannel.name}** (${channelAction}) telah disiapkan.`,
+        color: SUCCESS_COLOR
+      }).catch((logErr) => {
+        logger.warn(`[StageSetup] Gagal mengirim log aktivitas staf: ${logErr.message}`);
+      });
+    } catch (logErr) {
+      logger.warn(`[StageSetup] Gagal mencatat log aktivitas staf: ${logErr.message}`);
+    }
 
     // 9. Kirim Laporan Berhasil (Ephemeral)
     const successEmbed = new EmbedBuilder()
@@ -530,9 +531,8 @@ module.exports = {
       .setFooter({ text: 'Discord Server Builder • Stage Setup Engine' })
       .setTimestamp();
 
-    return interaction.reply({
-      embeds: [successEmbed],
-      ephemeral: true
+    return interaction.editReply({
+      embeds: [successEmbed]
     });
   }
 };
