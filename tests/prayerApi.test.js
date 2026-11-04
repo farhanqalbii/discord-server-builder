@@ -119,12 +119,29 @@ describe('Prayer API & Schedule Data Tests', () => {
     });
 
     it('Harus menolak pencarian tanggal yang tidak tersedia / di luar tahun yang di-cover', async () => {
-      await assert.rejects(
-        async () => {
-          await getPrayerTimesForDate('kota-bandung', '1990-01-01');
-        },
-        /tidak tersedia|tidak ditemukan/i
-      );
+      const originalFetch = global.fetch;
+      try {
+        global.fetch = async (url, options) => {
+          if (typeof url === 'string' && url.includes('/1990.json')) {
+            return {
+              ok: false,
+              status: 404,
+              statusText: 'Not Found',
+              json: async () => ({ error: 'Not Found' })
+            };
+          }
+          return originalFetch(url, options);
+        };
+
+        await assert.rejects(
+          async () => {
+            await getPrayerTimesForDate('kota-bandung', '1990-01-01');
+          },
+          /tidak tersedia|tidak ditemukan/i
+        );
+      } finally {
+        global.fetch = originalFetch;
+      }
     });
   });
 
