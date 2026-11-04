@@ -139,6 +139,12 @@ const COMMAND_REGISTRY = {
     description: 'Menampilkan informasi lengkap seputar server Discord ini.',
     usage: '/serverinfo'
   },
+  'football-setup': {
+    category: CommandCategory.SERVER_INFO,
+    accessLevel: AccessLevel.ADMIN,
+    description: 'Konfigurasi pusat informasi, pengingat, dan hasil pertandingan Persib & Man City.',
+    usage: '/football-setup [setup|status|test|enable|disable]'
+  },
 
   // 3. STATISTIK SERVER
   'stats': {

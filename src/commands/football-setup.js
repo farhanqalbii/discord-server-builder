@@ -1,0 +1,541 @@
+/**
+ * Discord Server Builder Bot - /football-setup Command
+ * Menyiapkan channel #football-info, mengelola status scheduler, konfigurasi klub,
+ * dan menyediakan fungsi pengujian format pengingat serta laporan pertandingan.
+ */
+
+const {
+  SlashCommandBuilder,
+  EmbedBuilder,
+  ChannelType,
+  PermissionFlagsBits
+} = require('discord.js');
+const { AccessLevel, CommandCategory, validateCommandAccess } = require('../utils/rbac');
+const { normalizeName } = require('../builders/matchingUtils');
+const {
+  getGuildFootballConfig,
+  saveGuildFootballConfig,
+  getGuildFootballState
+} = require('../services/footballConfig');
+const {
+  CLUBS,
+  getFootballApiStatus,
+  fetchClubFixtures,
+  fetchStandings
+} = require('../services/footballService');
+const {
+  buildMatchReminderEmbed,
+  buildMatchReportEmbed
+} = require('../services/footballFormatter');
+const { isSchedulerActive } = require('../services/footballScheduler');
+const { logStaffActivity, SUCCESS_COLOR, WARNING_COLOR, DANGER_COLOR } = require('../services/modLogService');
+const logger = require('../utils/logger');
+
+const FOOTBALL_CHANNEL_NAME = 'football-info';
+
+/**
+ * Mencari channel football-info yang sudah ada di server (exact / normalized)
+ * @param {import('discord.js').Guild} guild
+ * @returns {import('discord.js').GuildChannel|null}
+ */
+function findFootballChannel(guild) {
+  if (!guild || !guild.channels?.cache) return null;
+  const channelList = typeof guild.channels.cache.values === 'function'
+    ? Array.from(guild.channels.cache.values())
+    : (Array.isArray(guild.channels.cache) ? guild.channels.cache : []);
+
+  return channelList.find(c => {
+    if (!c || !c.name) return false;
+    const norm = normalizeName(c.name);
+    return norm === 'football-info' || norm === 'footballinfo' || c.name.toLowerCase().includes('football-info');
+  }) || null;
+}
+
+/**
+ * Mencari kategori INFORMATION jika tersedia di server
+ * @param {import('discord.js').Guild} guild
+ * @returns {import('discord.js').CategoryChannel|null}
+ */
+function findInformationCategory(guild) {
+  if (!guild || !guild.channels?.cache) return null;
+  const channelList = typeof guild.channels.cache.values === 'function'
+    ? Array.from(guild.channels.cache.values())
+    : (Array.isArray(guild.channels.cache) ? guild.channels.cache : []);
+
+  return channelList.find(c => {
+    if (!c || !c.name || c.type !== ChannelType.GuildCategory) return false;
+    const norm = normalizeName(c.name);
+    return norm === 'information' || norm === 'info' || c.name.toUpperCase().includes('INFORMATION');
+  }) || null;
+}
+
+/**
+ * Membangun permission overwrites untuk channel #football-info
+ * @param {import('discord.js').Guild} guild
+ * @param {import('discord.js').GuildMember|null} me
+ * @returns {Array<object>}
+ */
+function buildFootballChannelOverwrites(guild, me) {
+  const overwrites = [
+    {
+      id: guild.roles.everyone.id,
+      allow: [
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.ReadMessageHistory,
+        PermissionFlagsBits.AddReactions
+      ],
+      deny: [
+        PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.CreatePublicThreads,
+        PermissionFlagsBits.CreatePrivateThreads
+      ]
+    }
+  ];
+
+  if (me) {
+    overwrites.push({
+      id: me.id,
+      allow: [
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.EmbedLinks,
+        PermissionFlagsBits.AttachFiles,
+        PermissionFlagsBits.ReadMessageHistory
+      ]
+    });
+  }
+
+  return overwrites;
+}
+
+module.exports = {
+  accessLevel: AccessLevel.ADMIN,
+  category: CommandCategory.SERVER_INFO,
+
+  data: new SlashCommandBuilder()
+    .setName('football-setup')
+    .setDescription('Konfigurasi pusat informasi, pengingat, dan hasil pertandingan Persib & Man City.')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addSubcommand(sub =>
+      sub
+        .setName('setup')
+        .setDescription('Menyiapkan atau menggunakan kembali channel #football-info dan mengaktifkan scheduler.')
+    )
+    .addSubcommand(sub =>
+      sub
+        .setName('status')
+        .setDescription('Melihat status integrasi, scheduler, channel, dan jadwal pertandingan berikutnya.')
+    )
+    .addSubcommand(sub =>
+      sub
+        .setName('test')
+        .setDescription('Mengirim pesan pengujian simulasi (reminder atau hasil) ke channel #football-info.')
+        .addStringOption(opt =>
+          opt
+            .setName('tipe')
+            .setDescription('Jenis format pengujian yang ingin disimulasikan')
+            .setRequired(true)
+            .addChoices(
+              { name: 'Pengingat Persib (Match Day)', value: 'reminder_persib' },
+              { name: 'Pengingat Man City (D-1)', value: 'reminder_mancity' },
+              { name: 'Pengingat Gabungan (Kedua Klub)', value: 'reminder_combined' },
+              { name: 'Laporan Hasil: Menang', value: 'report_win' },
+              { name: 'Laporan Hasil: Seri', value: 'report_draw' },
+              { name: 'Laporan Hasil: Kalah', value: 'report_loss' },
+              { name: 'Update Klasemen Liga', value: 'standings' }
+            )
+        )
+    )
+    .addSubcommand(sub =>
+      sub
+        .setName('enable')
+        .setDescription('Mengaktifkan scheduler pengingat dan pemantauan hasil pertandingan.')
+    )
+    .addSubcommand(sub =>
+      sub
+        .setName('disable')
+        .setDescription('Menonaktifkan scheduler tanpa menghapus channel atau data tracking.')
+    ),
+
+  async execute(interaction) {
+    const { guild, user } = interaction;
+
+    if (!guild) {
+      return interaction.reply({
+        content: '❌ Perintah `/football-setup` hanya dapat dijalankan di dalam server Discord.',
+        ephemeral: true
+      });
+    }
+
+    // Acknowledge segera (< 3 detik) untuk mencegah DiscordAPIError 10062 Unknown interaction
+    await interaction.deferReply({ ephemeral: true });
+
+    // 1. Validasi Hak Akses RBAC (Administrator / Server Owner)
+    const accessCheck = validateCommandAccess(interaction, module.exports);
+    if (!accessCheck.isAllowed) {
+      return interaction.editReply({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(DANGER_COLOR)
+            .setTitle('❌ Akses Ditolak')
+            .setDescription(accessCheck.reason || 'Perintah ini dikhususkan untuk Administrator atau Pemilik Server.')
+        ]
+      });
+    }
+
+    const subcommand = interaction.options.getSubcommand();
+    const config = getGuildFootballConfig(guild.id);
+    const me = guild.members?.me;
+
+    // A. SUBCOMMAND: STATUS
+    if (subcommand === 'status') {
+      const apiStatus = getFootballApiStatus();
+      const schedulerStatus = isSchedulerActive();
+      const state = getGuildFootballState(guild.id);
+      const configuredChannel = config.channelId ? guild.channels.cache.get(config.channelId) : null;
+
+      let nextPersibText = 'Memuat jadwal...';
+      let nextCityText = 'Memuat jadwal...';
+
+      try {
+        const persibList = await fetchClubFixtures('persib', { allowMock: false });
+        if (persibList && persibList.length > 0) {
+          const next = persibList[0];
+          nextPersibText = `**${next.homeTeam.name}** vs **${next.awayTeam.name}**\n🏆 ${next.competition.name}\n📅 ${next.formattedDateId} (${next.timeWib})`;
+        } else if (persibList && persibList.success === false) {
+          nextPersibText = `⚠️ *Data jadwal belum tersedia (${persibList.unavailableReason || 'Koneksi API belum siap'})*`;
+        } else {
+          nextPersibText = 'Tidak ada jadwal terdekat.';
+        }
+
+        const cityList = await fetchClubFixtures('mancity', { allowMock: false });
+        if (cityList && cityList.length > 0) {
+          const next = cityList[0];
+          nextCityText = `**${next.homeTeam.name}** vs **${next.awayTeam.name}**\n🏆 ${next.competition.name}\n📅 ${next.formattedDateId} (${next.timeWib})`;
+        } else if (cityList && cityList.success === false) {
+          nextCityText = `⚠️ *Data jadwal belum tersedia (${cityList.unavailableReason || 'Koneksi API belum siap'})*`;
+        } else {
+          nextCityText = 'Tidak ada jadwal terdekat.';
+        }
+      } catch (err) {
+        nextPersibText = 'Gagal memuat jadwal terdekat.';
+        nextCityText = 'Gagal memuat jadwal terdekat.';
+      }
+
+      const remindersCount = Object.keys(state.remindersSent || {}).length;
+      const reportsCount = Object.keys(state.reportsSent || {}).length;
+
+      const quotaText = apiStatus.requestsRemaining !== null
+        ? `${apiStatus.requestsRemaining}/${apiStatus.requestsLimit || '100'} req (Mode: ${apiStatus.quotaMode || 'normal'})`
+        : 'Tidak Terpantau';
+
+      const statusEmbed = new EmbedBuilder()
+        .setColor(config.enabled ? SUCCESS_COLOR : WARNING_COLOR)
+        .setTitle('⚽ Status Fitur Football Info (Persib & Man City)')
+        .setDescription(
+          `Pusat monitoring jadwal, pengingat otomatis, dan laporan hasil pertandingan sepak bola.\n\n` +
+          `• **Status Fitur:** ${config.enabled ? '🟢 Aktif' : '🔴 Nonaktif'}\n` +
+          `• **Channel Target:** ${configuredChannel ? `<#${configuredChannel.id}> (\`#${configuredChannel.name}\`)` : '⚠️ Belum Dikonfigurasi (Gunakan `/football-setup setup`)'}\n` +
+          `• **Scheduler Bot:** ${schedulerStatus ? '🟢 Berjalan (Heartbeat 60s)' : '🟡 Nonaktif'}\n` +
+          `• **Waktu Pengingat:** **07.00 WIB** (Persib: Hari Pertandingan, Man City: H-1)\n` +
+          `• **Provider Data:** ${apiStatus.provider}\n` +
+          `• **Status Provider:** ${apiStatus.status}\n` +
+          `• **Sisa Kuota API:** ${quotaText}\n` +
+          `• **Riwayat Terkirim:** ${remindersCount} Pengingat • ${reportsCount} Laporan Hasil\n`
+        )
+        .addFields(
+          { name: '🔵 Jadwal Terdekat: Persib Bandung', value: nextPersibText, inline: false },
+          { name: '🩵 Jadwal Terdekat: Manchester City', value: nextCityText, inline: false }
+        )
+        .setFooter({ text: 'Discord Server Builder • Football Engine' })
+        .setTimestamp();
+
+      return interaction.editReply({ embeds: [statusEmbed] });
+    }
+
+    // B. SUBCOMMAND: ENABLE
+    if (subcommand === 'enable') {
+      if (!config.channelId) {
+        return interaction.editReply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(WARNING_COLOR)
+              .setTitle('⚠️ Channel Belum Dikonfigurasi')
+              .setDescription('Silakan jalankan `/football-setup setup` terlebih dahulu untuk menyiapkan channel `#football-info`.')
+          ]
+        });
+      }
+
+      saveGuildFootballConfig(guild.id, { enabled: true });
+      return interaction.editReply({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(SUCCESS_COLOR)
+            .setTitle('✅ Fitur Football Info Diaktifkan')
+            .setDescription(`Scheduler aktif dan akan mengirim pengingat serta laporan hasil ke <#${config.channelId}>.`)
+        ]
+      });
+    }
+
+    // C. SUBCOMMAND: DISABLE
+    if (subcommand === 'disable') {
+      saveGuildFootballConfig(guild.id, { enabled: false });
+      return interaction.editReply({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(WARNING_COLOR)
+            .setTitle('⏸️ Fitur Football Info Dinonaktifkan')
+            .setDescription('Scheduler dihentikan sementara. Seluruh channel dan riwayat data tetap dipertahankan.')
+        ]
+      });
+    }
+
+    // D. SUBCOMMAND: SETUP
+    if (subcommand === 'setup') {
+      // Periksa izin bot ManageChannels jika perlu membuat channel
+      if (me && typeof me.permissions?.has === 'function') {
+        if (!me.permissions.has(PermissionFlagsBits.ManageChannels)) {
+          return interaction.editReply({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(DANGER_COLOR)
+                .setTitle('❌ Izin Bot Tidak Mencukupi')
+                .setDescription('Bot memerlukan izin **Manage Channels (Kelola Saluran)** untuk membuat atau mengonfigurasi channel `#football-info`.')
+            ]
+          });
+        }
+      }
+
+      const existingChannel = findFootballChannel(guild);
+      let targetChannel = null;
+      let channelAction = 'reused';
+
+      if (existingChannel) {
+        if (existingChannel.type !== ChannelType.GuildText) {
+          return interaction.editReply({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(DANGER_COLOR)
+                .setTitle('❌ Konflik Tipe Channel')
+                .setDescription(
+                  `Ditemukan resource bernama **${existingChannel.name}**, namun tipenya bukan Text Channel (tipe: ${existingChannel.type}).\n\n` +
+                  'Sesuai aturan keamanan non-destruktif, bot tidak akan menghapus atau mengubah channel tersebut secara otomatis.'
+                )
+            ]
+          });
+        }
+        targetChannel = existingChannel;
+      } else {
+        // Buat channel baru
+        const infoCat = findInformationCategory(guild);
+        const overwrites = buildFootballChannelOverwrites(guild, me);
+
+        try {
+          targetChannel = await guild.channels.create({
+            name: FOOTBALL_CHANNEL_NAME,
+            type: ChannelType.GuildText,
+            parent: infoCat ? infoCat.id : null,
+            topic: 'Pusat jadwal pertandingan, pengingat, dan laporan hasil Persib Bandung & Manchester City.',
+            permissionOverwrites: overwrites,
+            reason: 'Setup channel Football Info oleh Administrator'
+          });
+          channelAction = 'created';
+          logger.success(`[FootballSetup] Channel #${targetChannel.name} berhasil dibuat di ${guild.name}`);
+        } catch (err) {
+          logger.error(`[FootballSetup] Gagal membuat channel #${FOOTBALL_CHANNEL_NAME}: ${err.message}`);
+          return interaction.editReply({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(DANGER_COLOR)
+                .setTitle('❌ Gagal Membuat Channel')
+                .setDescription(`Terjadi kesalahan teknis saat membuat channel: **${err.message}**`)
+            ]
+          });
+        }
+      }
+
+      // Simpan channelId dan aktifkan fitur
+      saveGuildFootballConfig(guild.id, {
+        channelId: targetChannel.id,
+        enabled: true
+      });
+
+      // Audit log pengurus
+      try {
+        await logStaffActivity(guild, {
+          executor: user,
+          action: '⚽ Setup Football Info',
+          description: `Channel <#${targetChannel.id}> (${channelAction}) telah disiapkan dan fitur diaktifkan.`,
+          color: SUCCESS_COLOR
+        }).catch(() => {});
+      } catch {}
+
+      const parentInfo = targetChannel.parentId
+        ? guild.channels.cache.get(targetChannel.parentId)?.name || 'Kategori Terkait'
+        : 'Root (Tanpa Kategori)';
+
+      const setupEmbed = new EmbedBuilder()
+        .setColor(SUCCESS_COLOR)
+        .setTitle('⚽ Setup Football Info Selesai')
+        .setDescription(
+          `Fitur Football Info untuk **Persib Bandung** dan **Manchester City** telah berhasil dikonfigurasi!\n\n` +
+          `📋 **Rincian Konfigurasi:**\n` +
+          `• **Channel:** <#${targetChannel.id}> (\`#${targetChannel.name}\`) [${channelAction === 'created' ? '✅ Baru Dibuat' : '♻️ Digunakan Kembali'}]\n` +
+          `• **Kategori Induk:** **${parentInfo}**\n` +
+          `• **Status Fitur:** 🟢 Aktif\n` +
+          `• **Pengingat Persib:** ⏰ Pukul **07.00 WIB** pada **Hari Pertandingan**\n` +
+          `• **Pengingat Man City:** ⏰ Pukul **07.00 WIB** pada **H-1 (D-1)**\n` +
+          `• **Laporan Hasil:** Otomatis dikirim setelah pertandingan Full Time / Selesai\n` +
+          `• **Update Klasemen:** Otomatis disertakan untuk pertandingan liga\n\n` +
+          `💡 *Anda dapat mengetik \`/football-setup test\` untuk menguji tampilan pengingat atau laporan hasil pertandingan.*`
+        )
+        .setFooter({ text: 'Discord Server Builder • Football Setup' })
+        .setTimestamp();
+
+      return interaction.editReply({ embeds: [setupEmbed] });
+    }
+
+    // E. SUBCOMMAND: TEST
+    if (subcommand === 'test') {
+      const testType = interaction.options.getString('tipe');
+      const targetChannel = config.channelId ? guild.channels.cache.get(config.channelId) : null;
+
+      if (!targetChannel) {
+        return interaction.editReply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(WARNING_COLOR)
+              .setTitle('⚠️ Channel Belum Tersedia')
+              .setDescription('Silakan jalankan `/football-setup setup` terlebih dahulu untuk membuat atau mendaftarkan channel `#football-info`.')
+          ]
+        });
+      }
+
+      let testEmbed = null;
+
+      if (testType === 'reminder_persib') {
+        const persibFixtures = await fetchClubFixtures('persib', { allowMock: true });
+        testEmbed = buildMatchReminderEmbed([persibFixtures[0]], { isTest: true });
+      } else if (testType === 'reminder_mancity') {
+        const cityFixtures = await fetchClubFixtures('mancity', { allowMock: true });
+        testEmbed = buildMatchReminderEmbed([cityFixtures[0]], { isTest: true });
+      } else if (testType === 'reminder_combined') {
+        const persibFixtures = await fetchClubFixtures('persib', { allowMock: true });
+        const cityFixtures = await fetchClubFixtures('mancity', { allowMock: true });
+        testEmbed = buildMatchReminderEmbed([persibFixtures[0], cityFixtures[0]], { isTest: true });
+      } else if (testType === 'report_win') {
+        const sampleFixture = {
+          id: 'test-win-1',
+          clubKey: 'persib',
+          competition: { name: 'BRI Liga 1 Indonesia', type: 'league', season: 2026 },
+          homeTeam: { name: 'Persib Bandung' },
+          awayTeam: { name: 'Persija Jakarta' },
+          status: { label: 'Full Time (Selesai)' },
+          formattedDateId: 'Sabtu, 14 November 2026',
+          timeWib: '19.00 WIB',
+          venue: 'Stadion Gelora Bandung Lautan Api',
+          score: { home: 3, away: 1 },
+          events: [
+            { time: 18, player: 'David da Silva', assist: 'Ciro Alves', type: 'Goal' },
+            { time: 54, player: 'Beckham Putra', assist: null, type: 'Goal' },
+            { time: 77, player: 'Ciro Alves', assist: 'Marc Klok', type: 'Goal' },
+            { time: 89, player: 'Gustavo Almeida', assist: null, type: 'Goal' }
+          ],
+          statistics: [
+            { statistics: [{ type: 'Ball Possession', value: '58%' }, { type: 'Total Shots', value: 16 }, { type: 'Shots on Goal', value: 8 }, { type: 'Corner Kicks', value: 6 }, { type: 'Fouls', value: 10 }, { type: 'Yellow Cards', value: 2 }, { type: 'Red Cards', value: 0 }] },
+            { statistics: [{ type: 'Ball Possession', value: '42%' }, { type: 'Total Shots', value: 8 }, { type: 'Shots on Goal', value: 3 }, { type: 'Corner Kicks', value: 2 }, { type: 'Fouls', value: 15 }, { type: 'Yellow Cards', value: 3 }, { type: 'Red Cards', value: 0 }] }
+          ]
+        };
+        const standings = await fetchStandings('liga-1', 'persib', 2026, { allowMock: true });
+        testEmbed = buildMatchReportEmbed(sampleFixture, 'persib', standings, { isTest: true });
+      } else if (testType === 'report_draw') {
+        const sampleFixture = {
+          id: 'test-draw-1',
+          clubKey: 'mancity',
+          competition: { name: 'Premier League', type: 'league', season: 2026 },
+          homeTeam: { name: 'Arsenal' },
+          awayTeam: { name: 'Manchester City' },
+          status: { label: 'Full Time (Selesai)' },
+          formattedDateId: 'Minggu, 15 November 2026',
+          timeWib: '23.30 WIB',
+          venue: 'Emirates Stadium',
+          score: { home: 2, away: 2 },
+          events: [
+            { time: 9, player: 'Erling Haaland', assist: 'Savinho', type: 'Goal' },
+            { time: 22, player: 'Riccardo Calafiori', assist: 'Gabriel Martinelli', type: 'Goal' },
+            { time: 45, extraTime: 1, player: 'Gabriel Magalhaes', assist: 'Bukayo Saka', type: 'Goal' },
+            { time: 90, extraTime: 8, player: 'John Stones', assist: null, type: 'Goal' }
+          ],
+          statistics: [
+            { statistics: [{ type: 'Ball Possession', value: '22%' }, { type: 'Total Shots', value: 5 }, { type: 'Shots on Goal', value: 3 }, { type: 'Corner Kicks', value: 3 }, { type: 'Fouls', value: 7 }, { type: 'Yellow Cards', value: 4 }, { type: 'Red Cards', value: 1 }] },
+            { statistics: [{ type: 'Ball Possession', value: '78%' }, { type: 'Total Shots', value: 33 }, { type: 'Shots on Goal', value: 11 }, { type: 'Corner Kicks', value: 17 }, { type: 'Fouls', value: 6 }, { type: 'Yellow Cards', value: 2 }, { type: 'Red Cards', value: 0 }] }
+          ]
+        };
+        const standings = await fetchStandings('pl', 'mancity', 2026, { allowMock: true });
+        testEmbed = buildMatchReportEmbed(sampleFixture, 'mancity', standings, { isTest: true });
+      } else if (testType === 'report_loss') {
+        const sampleFixture = {
+          id: 'test-loss-1',
+          clubKey: 'persib',
+          competition: { name: 'Piala Indonesia', type: 'cup', season: 2026 },
+          homeTeam: { name: 'Arema FC' },
+          awayTeam: { name: 'Persib Bandung' },
+          status: { label: 'Full Time (Selesai)' },
+          formattedDateId: 'Rabu, 18 November 2026',
+          timeWib: '15.30 WIB',
+          venue: 'Stadion Kanjuruhan',
+          score: { home: 2, away: 1 },
+          events: [
+            { time: 30, player: 'Dalberto', assist: null, type: 'Goal' },
+            { time: 70, player: 'Tyronne del Pino', assist: 'Marc Klok', type: 'Goal' },
+            { time: 85, player: 'Charles Lokolingoy', assist: null, type: 'Goal' }
+          ]
+        };
+        testEmbed = buildMatchReportEmbed(sampleFixture, 'persib', null, { isTest: true });
+      } else if (testType === 'standings') {
+        const sampleFixture = {
+          id: 'test-standings-1',
+          clubKey: 'mancity',
+          competition: { name: 'Premier League', type: 'league', season: 2026 },
+          homeTeam: { name: 'Manchester City' },
+          awayTeam: { name: 'Liverpool' },
+          status: { label: 'Full Time (Selesai)' },
+          formattedDateId: 'Sabtu, 21 November 2026',
+          timeWib: '19.30 WIB',
+          venue: 'Etihad Stadium',
+          score: { home: 1, away: 0 }
+        };
+        const standings = await fetchStandings('pl', 'mancity', 2026, { allowMock: true });
+        testEmbed = buildMatchReportEmbed(sampleFixture, 'mancity', standings, { isTest: true });
+      }
+
+      try {
+        await targetChannel.send({ embeds: [testEmbed] });
+        return interaction.editReply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(SUCCESS_COLOR)
+              .setTitle('🧪 Simulasi Pesan Berhasil Terkirim')
+              .setDescription(`Pesan simulasi tipe **${testType}** telah berhasil dikirim ke channel <#${targetChannel.id}>.`)
+          ]
+        });
+      } catch (err) {
+        return interaction.editReply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(DANGER_COLOR)
+              .setTitle('❌ Gagal Mengirim Pesan Simulasi')
+              .setDescription(`Terjadi error saat mengirim ke <#${targetChannel.id}>: **${err.message}**`)
+          ]
+        });
+      }
+    }
+
+    return interaction.editReply({ content: 'Subcommand tidak dikenali.' });
+  },
+
+  // Helper exports untuk testing
+  findFootballChannel,
+  findInformationCategory,
+  buildFootballChannelOverwrites
+};

@@ -8,6 +8,7 @@ const { getAllActiveGuildStats } = require('../services/statsConfig');
 const { updateStatsChannels } = require('../services/statsService');
 const { startPrayerScheduler } = require('../services/prayerScheduler');
 const { startRecommendationScheduler } = require('../services/recommendationScheduler');
+const { startFootballScheduler } = require('../services/footballScheduler');
 const logger = require('../utils/logger');
 
 module.exports = {
@@ -73,6 +74,13 @@ module.exports = {
       startRecommendationScheduler(client);
     } catch (recErr) {
       logger.error('Gagal memulai recommendation scheduler:', recErr.message);
+    }
+
+    // Inisialisasi Football Info Scheduler (Persib & Man City) untuk seluruh server
+    try {
+      startFootballScheduler(client);
+    } catch (footErr) {
+      logger.error('Gagal memulai football info scheduler:', footErr.message);
     }
 
     // Inisialisasi header panduan di #moderation-logs untuk seluruh server jika channel masih kosong
