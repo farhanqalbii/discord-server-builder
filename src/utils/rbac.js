@@ -293,6 +293,12 @@ const COMMAND_REGISTRY = {
     description: 'Menyiapkan channel privat #bot-commands di bawah kategori STAFF untuk command pengurus.',
     usage: '/bot-commands-setup [staff_role:<@role>]'
   },
+  'stage-setup': {
+    category: CommandCategory.SERVER_BUILDER,
+    accessLevel: AccessLevel.ADMIN,
+    description: 'Menyiapkan kategori 📢 STAGE dan Stage Channel Diskusi secara aman dan idempoten.',
+    usage: '/stage-setup'
+  },
 
   // 8. ROLE GATE & ONBOARDING
   'role-gate-setup': {
