@@ -36,6 +36,9 @@ const MATCH_DETAILS_TTL_MS = 60 * 60 * 1000;     // 1 jam (detail laga tuntas)
 const STANDINGS_TTL_MS = 180 * 60 * 1000;        // 3 jam (klasemen liga)
 const HEALTH_CHECK_TTL_MS = 15 * 60 * 1000;      // 15 menit (cache pemeriksaan /status akun)
 
+// Rentang pencarian jadwal pertandingan (default 30 hari ke depan, bebas parameter 'next')
+const DEFAULT_SEARCH_DAYS = 30;
+
 // In-Memory Shared Cache: key -> { data, source, isMock, fetchedAt, expiresAt }
 const memoryCache = new Map();
 
@@ -130,6 +133,25 @@ function getWibDateParts(dateInput) {
     timeWib: `${hour}:${minute} WIB`,
     formattedDateId: `${dayName}, ${parseInt(day, 10)} ${monthName} ${year}`,
     dayName
+  };
+}
+
+/**
+ * Menghitung rentang tanggal pencarian jadwal dalam zona Asia/Jakarta (WIB)
+ * Menggunakan from (hari ini) dan to (+daysAhead hari) untuk kompatibilitas penuh Free Tier API-Football
+ * @param {string|Date|null} [startDateInput=null]
+ * @param {number} [daysAhead=DEFAULT_SEARCH_DAYS]
+ * @returns {{ startDate: string, endDate: string, daysAhead: number }}
+ */
+function getSearchDateRange(startDateInput = null, daysAhead = DEFAULT_SEARCH_DAYS) {
+  const now = startDateInput ? new Date(startDateInput).getTime() : Date.now();
+  const startWib = getWibDateParts(now);
+  const validDays = typeof daysAhead === 'number' && daysAhead > 0 ? daysAhead : DEFAULT_SEARCH_DAYS;
+  const endWib = getWibDateParts(now + validDays * 24 * 60 * 60 * 1000);
+  return {
+    startDate: startWib.isoDate,
+    endDate: endWib.isoDate,
+    daysAhead: validDays
   };
 }
 
@@ -948,16 +970,19 @@ function createFixturesResult(fixtures = [], meta = {}) {
 
 /**
  * Mengambil jadwal pertandingan klub (Persib / Man City) dengan isolasi mock, cache TTL, dan single-flight request
- * Menemukan laga upcoming (next=10) DAN laga hari ini (date=YYYY-MM-DD timezone Asia/Jakarta)
+ * Menggunakan filter rentang tanggal (from & to) serta timezone=Asia/Jakarta pada endpoint /fixtures.
+ * Kompatibel 100% dengan Free Tier API-Football (bebas ketergantungan parameter 'next').
  * @param {'persib' | 'mancity'} clubKey
  * @param {object} [options]
  * @param {boolean} [options.allowMock=false] - Hanya true untuk /football-setup test atau unit test
  * @param {boolean} [options.forceRefresh=false]
+ * @param {string} [options.from] - Tanggal awal YYYY-MM-DD (default hari ini WIB)
+ * @param {string} [options.to] - Tanggal akhir YYYY-MM-DD (default hari ini + 30 hari WIB)
+ * @param {number} [options.daysAhead=30] - Rentang hari pencarian ke depan
  * @returns {Promise<Array<object>>} Mengembalikan Array beranotasi { success, data, source, isMock, error, httpStatus, resultsCount }
  */
 async function fetchClubFixtures(clubKey, options = {}) {
   const club = clubKey.toLowerCase() === 'persib' ? CLUBS.PERSIB : CLUBS.MANCITY;
-  const cacheKey = `fixtures:${club.key}`;
 
   // 1. Jalur Mock Khusus Test / Simulasi
   if (options.allowMock) {
@@ -971,15 +996,22 @@ async function fetchClubFixtures(clubKey, options = {}) {
     });
   }
 
-  // 2. Cek In-Flight Single-Flight Promise (Deduplikasi Request Bersamaan)
-  if (inFlightRequests.has(cacheKey) && !options.forceRefresh) {
-    return inFlightRequests.get(cacheKey);
+  const now = Date.now();
+  const dateRange = getSearchDateRange(options.from || now, options.daysAhead || DEFAULT_SEARCH_DAYS);
+  const startDate = options.from || dateRange.startDate;
+  const endDate = options.to || dateRange.endDate;
+
+  const rangeCacheKey = `fixtures:${club.key}:${startDate}:${endDate}`;
+
+  // 2. Cek In-Flight Single-Flight Promise (Deduplikasi Request Bersamaan untuk rentang yang SAMA)
+  if (!options.forceRefresh && inFlightRequests.has(rangeCacheKey)) {
+    return inFlightRequests.get(rangeCacheKey);
   }
 
-  // 3. Cek In-Memory Cache
-  if (!options.forceRefresh && memoryCache.has(cacheKey)) {
-    const cached = memoryCache.get(cacheKey);
-    if (cached.expiresAt > Date.now()) {
+  // 3. Cek In-Memory Cache (hanya key rentang tanggal spesifik)
+  if (!options.forceRefresh && memoryCache.has(rangeCacheKey)) {
+    const cached = memoryCache.get(rangeCacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
       return createFixturesResult(cached.data, {
         success: true,
         source: 'cache',
@@ -992,20 +1024,25 @@ async function fetchClubFixtures(clubKey, options = {}) {
     }
   }
 
-  // 4. Cek Persistent Shared Cache dari Disk (Memeriksa CACHE_VERSION)
+  // 4. Cek Persistent Shared Cache dari Disk (hanya key rentang tanggal spesifik)
   if (!options.forceRefresh) {
-    const persistent = getPersistentSharedCache(cacheKey);
+    const persistent = getPersistentSharedCache(rangeCacheKey);
     if (persistent && persistent.expiresAt > Date.now() && !persistent.isMock) {
-      memoryCache.set(cacheKey, persistent);
-      return createFixturesResult(persistent.data, {
-        success: true,
-        source: 'persistent-cache',
-        isMock: false,
-        fetchedAt: persistent.fetchedAt,
-        expiresAt: persistent.expiresAt,
-        httpStatus: 200,
-        resultsCount: persistent.data.length
-      });
+      // Verifikasi metadata rentang jika tersedia
+      const matchesRange = (!persistent.startDate || persistent.startDate === startDate) &&
+                           (!persistent.endDate || persistent.endDate === endDate);
+      if (matchesRange) {
+        memoryCache.set(rangeCacheKey, persistent);
+        return createFixturesResult(persistent.data, {
+          success: true,
+          source: 'persistent-cache',
+          isMock: false,
+          fetchedAt: persistent.fetchedAt,
+          expiresAt: persistent.expiresAt,
+          httpStatus: 200,
+          resultsCount: persistent.data.length
+        });
+      }
     }
   }
 
@@ -1031,59 +1068,36 @@ async function fetchClubFixtures(clubKey, options = {}) {
     }
 
     try {
-      const now = Date.now();
-      const nowWib = getWibDateParts(now);
-      const todayDateWib = nowWib.isoDate;
+      // Endpoint /fixtures menggunakan parameter from, to, team, dan timezone=Asia/Jakarta
+      // Kompatibel 100% dengan Free Tier API-Football (tanpa parameter 'next')
+      const fixturesUrl = `${providerCfg.baseUrl}/fixtures?team=${club.apiFootballId}&from=${encodeURIComponent(startDate)}&to=${encodeURIComponent(endDate)}&timezone=Asia/Jakarta`;
 
-      const upcomingUrl = `${providerCfg.baseUrl}/fixtures?team=${club.apiFootballId}&next=10`;
-      const todayUrl = `${providerCfg.baseUrl}/fixtures?team=${club.apiFootballId}&date=${todayDateWib}&timezone=Asia/Jakarta`;
+      const fixturesData = await fetchJsonWithTimeout(fixturesUrl, providerCfg.headers, REQUEST_TIMEOUT_MS, false);
+
+      // P0: Validasi ketat format respons API
+      // Respons provider HARUS memiliki properti 'response' berupa Array
+      if (!fixturesData || !Array.isArray(fixturesData.response)) {
+        const invalidErr = new Error('Respons provider API-Football tidak valid: properti "response" harus berupa array');
+        invalidErr.code = 'INVALID_RESPONSE';
+        invalidErr.status = 502;
+        throw invalidErr;
+      }
 
       const mergedMap = new Map();
-      let hasSuccessfulResponse = false;
-
-      // Request 1: Ambil jadwal hari ini (WIB) untuk menemukan laga yang kickoff/live/selesai hari ini
-      try {
-        const todayData = await fetchJsonWithTimeout(todayUrl, providerCfg.headers, REQUEST_TIMEOUT_MS, false);
-        if (todayData && Array.isArray(todayData.response)) {
-          hasSuccessfulResponse = true;
-          for (const item of todayData.response) {
-            const normalized = normalizeApiFootballFixture(item, club.key);
-            if (normalized) {
-              mergedMap.set(String(normalized.id), normalized);
-            }
-          }
+      for (const item of fixturesData.response) {
+        const normalized = normalizeApiFootballFixture(item, club.key);
+        if (normalized) {
+          mergedMap.set(String(normalized.id), normalized);
         }
-      } catch (todayErr) {
-        if (todayErr.code === 'UNAUTHORIZED' || todayErr.code === 'RATE_LIMITED' || todayErr.code === 'PLAN_RESTRICTION' || todayErr.code === 'BUDGET_EXHAUSTED') {
-          throw todayErr;
-        }
-        logger.debug(`[FootballService] Fetch today fixtures untuk ${club.key} gagal: ${todayErr.message}`);
-      }
-
-      // Request 2: Ambil jadwal upcoming (next 10) untuk masa depan (misal Manchester City H-1 besok)
-      try {
-        const upcomingData = await fetchJsonWithTimeout(upcomingUrl, providerCfg.headers, REQUEST_TIMEOUT_MS, false);
-        if (upcomingData && Array.isArray(upcomingData.response)) {
-          hasSuccessfulResponse = true;
-          for (const item of upcomingData.response) {
-            const normalized = normalizeApiFootballFixture(item, club.key);
-            if (normalized && !mergedMap.has(String(normalized.id))) {
-              mergedMap.set(String(normalized.id), normalized);
-            }
-          }
-        }
-      } catch (upErr) {
-        if (!hasSuccessfulResponse) {
-          throw upErr;
-        }
-        logger.debug(`[FootballService] Fetch upcoming fixtures untuk ${club.key} gagal: ${upErr.message}`);
-      }
-
-      if (!hasSuccessfulResponse) {
-        throw new Error('Gagal mendapatkan respons valid dari provider');
       }
 
       const combined = Array.from(mergedMap.values());
+      // Urutkan secara kronologis berdasarkan waktu kickoff
+      combined.sort((a, b) => {
+        const timeA = a.kickOffUtc ? new Date(a.kickOffUtc).getTime() : 0;
+        const timeB = b.kickOffUtc ? new Date(b.kickOffUtc).getTime() : 0;
+        return timeA - timeB;
+      });
 
       updateConnectionHealth({
         status: 'connected',
@@ -1099,10 +1113,13 @@ async function fetchClubFixtures(clubKey, options = {}) {
           source: 'api-football',
           isMock: false,
           fetchedAt: new Date().toISOString(),
-          expiresAt: now + FIXTURES_EMPTY_TTL_MS
+          expiresAt: now + FIXTURES_EMPTY_TTL_MS,
+          startDate,
+          endDate,
+          clubKey: club.key
         };
-        memoryCache.set(cacheKey, entry);
-        savePersistentSharedCache(cacheKey, entry);
+        memoryCache.set(rangeCacheKey, entry);
+        savePersistentSharedCache(rangeCacheKey, entry);
 
         return createFixturesResult([], {
           success: true,
@@ -1128,11 +1145,14 @@ async function fetchClubFixtures(clubKey, options = {}) {
         source: 'api-football',
         isMock: false,
         fetchedAt: new Date().toISOString(),
-        expiresAt: now + ttl
+        expiresAt: now + ttl,
+        startDate,
+        endDate,
+        clubKey: club.key
       };
 
-      memoryCache.set(cacheKey, entry);
-      savePersistentSharedCache(cacheKey, entry);
+      memoryCache.set(rangeCacheKey, entry);
+      savePersistentSharedCache(rangeCacheKey, entry);
 
       // Daftarkan seluruh fixture valid ke persistent Active Match Watchlist
       for (const fx of combined) {
@@ -1171,12 +1191,12 @@ async function fetchClubFixtures(clubKey, options = {}) {
         resultsCount: 0
       });
     } finally {
-      inFlightRequests.delete(cacheKey);
+      inFlightRequests.delete(rangeCacheKey);
     }
   };
 
   const promise = executeFetch();
-  inFlightRequests.set(cacheKey, promise);
+  inFlightRequests.set(rangeCacheKey, promise);
   return promise;
 }
 
@@ -1444,7 +1464,9 @@ module.exports = {
   MATCH_DETAILS_TTL_MS,
   STANDINGS_TTL_MS,
   HEALTH_CHECK_TTL_MS,
+  DEFAULT_SEARCH_DAYS,
   getWibDateParts,
+  getSearchDateRange,
   normalizeMatchStatus,
   getFootballApiStatus,
   getProviderConfig,

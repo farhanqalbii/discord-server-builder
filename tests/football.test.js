@@ -16,6 +16,7 @@ const footballConfig = require('../src/services/footballConfig');
 const footballScheduler = require('../src/services/footballScheduler');
 const footballFormatter = require('../src/services/footballFormatter');
 const footballSetupCmd = require('../src/commands/football-setup');
+const templatesEngine = require('../src/builders/templates');
 const { AccessLevel, CommandCategory, validateCommandAccess } = require('../src/utils/rbac');
 
 const TEST_GUILD_ID = 'guild-football-test-123';
@@ -1241,8 +1242,11 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       assert.equal(result.data.length, 0);
 
       // Pastikan response error TIDAK disimpan ke persistent shared cache
+      const range = footballService.getSearchDateRange();
+      const rangeKey = `fixtures:persib:${range.startDate}:${range.endDate}`;
       const cache = footballConfig.getPersistentSharedCache('fixtures:persib');
       assert.equal(cache, null, 'Cache tidak boleh menyimpan error sebagai fixtures sukses');
+      assert.equal(footballConfig.getPersistentSharedCache(rangeKey), null, 'Cache rentang tanggal juga tidak boleh menyimpan error');
     });
 
     test('8b. HTTP 200 dengan errors.requests (Rate Limit Exceeded) ditolak dengan status RATE_LIMITED', async () => {
@@ -1333,8 +1337,11 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       assert.equal(result.success, true);
       assert.equal(result.resultsCount, 0);
 
-      const cached = footballConfig.getPersistentSharedCache('fixtures:persib');
-      assert.ok(cached, 'Hasil kosong valid harus dicache');
+      const range = footballService.getSearchDateRange();
+      const rangeKey = `fixtures:persib:${range.startDate}:${range.endDate}`;
+      const cached = footballConfig.getPersistentSharedCache(rangeKey);
+      assert.ok(cached, 'Hasil kosong valid harus dicache pada key rentang tanggal');
+      assert.equal(footballConfig.getPersistentSharedCache('fixtures:persib'), null, 'Key legacy tidak boleh ditulis');
       const ttlMs = cached.expiresAt - now;
       assert.ok(ttlMs <= 16 * 60 * 1000, 'TTL tidak boleh 120 menit untuk hasil kosong');
       assert.ok(ttlMs >= 14 * 60 * 1000, 'TTL minimal 14-15 menit');
@@ -1558,9 +1565,14 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
         score: {}
       };
 
-      // Mock fetch: URL dengan date mengembalikan laga hari ini, URL next=10 mengembalikan laga masa depan
+      // Mock fetch: URL dengan from mengembalikan laga hari ini (tanpa parameter next)
       global.fetch = async (url) => {
-        if (url.includes(`date=${todayDate}`)) {
+        assert.ok(!url.includes('next='), 'Request normal TIDAK boleh menyertakan parameter next=');
+        assert.ok(url.includes('from='), 'Request harus menyertakan parameter from=');
+        assert.ok(url.includes('to='), 'Request harus menyertakan parameter to=');
+        assert.ok(url.includes('timezone=Asia/Jakarta') || url.includes('timezone=Asia%2FJakarta'), 'Request harus menyertakan timezone=Asia/Jakarta');
+
+        if (url.includes('team=2378')) {
           return {
             ok: true,
             status: 200,
@@ -1599,7 +1611,7 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       assert.equal(wlEntry.state, 'LIVE');
     });
 
-    test('10c. Discovery Manchester City H-1 tetap ditemukan melalui endpoint upcoming next=10', async () => {
+    test('10c. Discovery Manchester City H-1 tetap ditemukan melalui endpoint rentang tanggal (from & to)', async () => {
       process.env.FOOTBALL_API_PROVIDER = 'direct';
       process.env.FOOTBALL_API_KEY = 'valid_mancity_token';
 
@@ -1624,7 +1636,12 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       };
 
       global.fetch = async (url) => {
-        if (url.includes('next=10')) {
+        assert.ok(!url.includes('next='), 'Request normal TIDAK boleh menyertakan parameter next=');
+        assert.ok(url.includes('from='), 'Request harus menyertakan parameter from=');
+        assert.ok(url.includes('to='), 'Request harus menyertakan parameter to=');
+        assert.ok(url.includes('timezone=Asia/Jakarta') || url.includes('timezone=Asia%2FJakarta'), 'Request harus menyertakan timezone=Asia/Jakarta');
+
+        if (url.includes('team=50')) {
           return {
             ok: true,
             status: 200,
@@ -1689,6 +1706,666 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       const status = footballService.getFootballApiStatus();
       assert.equal(status.status, 'Terhubung (Connected)');
       assert.equal(status.requestsRemaining, 88);
+    });
+  });
+
+  describe('11. Free Tier API-Football Compatibility & Date Range Fixture Discovery', () => {
+    beforeEach(() => {
+      footballService.clearFootballCache();
+      const gs = footballConfig.getGlobalFootballState();
+      gs.watchlist = {};
+      gs.sharedCache = {};
+      gs.requestLog = [];
+      footballConfig.saveGlobalFootballState({ watchlist: {}, sharedCache: {}, requestLog: [] });
+    });
+
+    test('11a. Pencarian fixture menggunakan parameter from, to, team, dan timezone=Asia/Jakarta tanpa next', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_free_key_1';
+
+      let capturedUrl = null;
+      global.fetch = async (url) => {
+        capturedUrl = url;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            errors: {},
+            results: 0,
+            response: []
+          })
+        };
+      };
+
+      await footballService.fetchClubFixtures('persib');
+
+      assert.ok(capturedUrl, 'Fetch harus dipanggil');
+      assert.ok(!capturedUrl.includes('next='), 'URL TIDAK boleh menyertakan parameter next');
+      assert.ok(capturedUrl.includes('from='), 'URL harus menyertakan parameter from');
+      assert.ok(capturedUrl.includes('to='), 'URL harus menyertakan parameter to');
+      assert.ok(capturedUrl.includes('team=2378'), 'URL harus menyertakan ID Persib Bandung (2378)');
+      assert.ok(capturedUrl.includes('timezone=Asia/Jakarta') || capturedUrl.includes('timezone=Asia%2FJakarta'), 'URL harus menyertakan timezone Asia/Jakarta');
+    });
+
+    test('11b. Persib Bandung dan Manchester City dicari secara terpisah dengan ID tim yang tepat', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_free_key_2';
+
+      const queriedTeams = [];
+      global.fetch = async (url) => {
+        if (url.includes('team=2378')) queriedTeams.push('persib');
+        if (url.includes('team=50')) queriedTeams.push('mancity');
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({ errors: {}, results: 0, response: [] })
+        };
+      };
+
+      await footballService.fetchClubFixtures('persib');
+      await footballService.fetchClubFixtures('mancity');
+
+      assert.deepEqual(queriedTeams, ['persib', 'mancity'], 'Persib (2378) dan Man City (50) harus dicari secara terpisah');
+    });
+
+    test('11c. Pertandingan lintas kompetisi (Liga 1, ACL Two, EPL, UCL) tetap terdeteksi', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_free_key_3';
+
+      const multiLeagueFixtures = [
+        {
+          fixture: { id: 101, date: '2026-11-10T12:00:00.000Z', status: { short: 'NS' } },
+          league: { id: 800, name: 'BRI Liga 1 Indonesia' },
+          teams: { home: { name: 'Persib Bandung' }, away: { name: 'Persebaya' } },
+          goals: { home: null, away: null },
+          score: {}
+        },
+        {
+          fixture: { id: 102, date: '2026-11-20T12:00:00.000Z', status: { short: 'NS' } },
+          league: { id: 17, name: 'AFC Champions League Two' },
+          teams: { home: { name: 'Zhejiang FC' }, away: { name: 'Persib Bandung' } },
+          goals: { home: null, away: null },
+          score: {}
+        }
+      ];
+
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({ errors: {}, results: 2, response: multiLeagueFixtures })
+      });
+
+      const res = await footballService.fetchClubFixtures('persib');
+      assert.equal(res.success, true);
+      assert.equal(res.data.length, 2);
+      assert.equal(res.data[0].competition.name, 'BRI Liga 1 Indonesia');
+      assert.equal(res.data[1].competition.name, 'AFC Champions League Two');
+    });
+
+    test('11d. Pertandingan hari ini yang sudah dimulai (LIVE 1H) tetap ditemukan dan didaftarkan ke Watchlist', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_free_key_4';
+
+      const todayIso = footballService.getWibDateParts(Date.now()).isoDate;
+      const liveFixture = {
+        fixture: {
+          id: 771122,
+          date: `${todayIso}T08:00:00.000Z`,
+          status: { short: '1H', long: 'First Half' }
+        },
+        league: { id: 17, name: 'AFC Champions League Two' },
+        teams: { home: { name: 'Melbourne Victory' }, away: { name: 'Persib Bandung' } },
+        goals: { home: 1, away: 0 },
+        score: {}
+      };
+
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({ errors: {}, results: 1, response: [liveFixture] })
+      });
+
+      const res = await footballService.fetchClubFixtures('persib');
+      assert.equal(res.data.length, 1);
+      assert.equal(res.data[0].status.isLive, true);
+
+      const wl = footballConfig.getWatchlistEntry(771122);
+      assert.ok(wl, 'Laga live hari ini harus otomatis terdaftar di Active Match Watchlist');
+      assert.equal(wl.state, 'LIVE');
+    });
+
+    test('11e. Penggabungan hasil tidak menghasilkan fixture duplikat (deduplikasi ID)', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_free_key_5';
+
+      const duplicateFixtures = [
+        {
+          fixture: { id: 3001, date: '2026-11-15T12:00:00.000Z', status: { short: 'NS' } },
+          league: { id: 800, name: 'BRI Liga 1' },
+          teams: { home: { name: 'Persib Bandung' }, away: { name: 'Persis Solo' } },
+          goals: { home: null, away: null },
+          score: {}
+        },
+        {
+          fixture: { id: 3001, date: '2026-11-15T12:00:00.000Z', status: { short: 'NS' } },
+          league: { id: 800, name: 'BRI Liga 1' },
+          teams: { home: { name: 'Persib Bandung' }, away: { name: 'Persis Solo' } },
+          goals: { home: null, away: null },
+          score: {}
+        }
+      ];
+
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({ errors: {}, results: 2, response: duplicateFixtures })
+      });
+
+      const res = await footballService.fetchClubFixtures('persib');
+      assert.equal(res.data.length, 1, 'Hasil harus terdeduplikasi menjadi tepat 1 fixture');
+      assert.equal(res.data[0].id, '3001');
+    });
+
+    test('11f. Cache mencegah request pencarian yang berulang dalam rentang TTL', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_free_key_6';
+
+      let fetchCount = 0;
+      global.fetch = async () => {
+        fetchCount++;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            errors: {},
+            results: 1,
+            response: [{
+              fixture: { id: 4001, date: '2026-11-25T12:00:00.000Z', status: { short: 'NS' } },
+              league: { id: 800, name: 'BRI Liga 1' },
+              teams: { home: { name: 'Persib' }, away: { name: 'Semen Padang' } },
+              goals: { home: null, away: null },
+              score: {}
+            }]
+          })
+        };
+      };
+
+      const first = await footballService.fetchClubFixtures('persib');
+      assert.equal(fetchCount, 1, 'Panggilan pertama harus memicu HTTP request');
+      assert.equal(first.source, 'api-football');
+
+      const second = await footballService.fetchClubFixtures('persib');
+      assert.equal(fetchCount, 1, 'Panggilan kedua dalam TTL TIDAK boleh memicu HTTP request baru');
+      assert.equal(second.source, 'cache');
+      assert.equal(second.data.length, 1);
+    });
+
+    test('11g. Error API batasan paket (Free plans do not have access to Next) tidak dianggap sebagai hasil kosong', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_free_key_7';
+
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({
+          errors: { plan: 'Free plans do not have access to the Next parameter.' },
+          results: 0,
+          response: []
+        })
+      });
+
+      const res = await footballService.fetchClubFixtures('persib');
+      assert.equal(res.success, false, 'Error plan harus menandai result tidak sukses');
+      assert.equal(res.unavailableReason, 'PLAN_RESTRICTION');
+
+      const range = footballService.getSearchDateRange();
+      const rangeKey = `fixtures:persib:${range.startDate}:${range.endDate}`;
+      const cached = footballConfig.getPersistentSharedCache('fixtures:persib');
+      assert.equal(cached, null, 'Error paket tidak boleh disimpan ke persistent cache');
+      assert.equal(footballConfig.getPersistentSharedCache(rangeKey), null, 'Cache rentang tanggal juga tidak boleh menyimpan error');
+    });
+
+    test('11h. Rate limit HTTP 429 dan timeout ditangani secara aman', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_free_key_8';
+
+      // Uji 1: Rate Limit 429
+      global.fetch = async () => ({
+        ok: false,
+        status: 429,
+        statusText: 'Too Many Requests',
+        headers: new Map([['retry-after', '60']])
+      });
+
+      const res429 = await footballService.fetchClubFixtures('persib');
+      assert.equal(res429.success, false);
+      assert.equal(res429.unavailableReason, 'RATE_LIMITED');
+
+      // Uji 2: Timeout (Reset rateLimit dan cache terlebih dahulu agar request diizinkan keluar)
+      footballService.clearFootballCache();
+      const gs = footballConfig.getGlobalFootballState();
+      gs.rateLimit.isRateLimited = false;
+      gs.rateLimit.resetAt = null;
+      gs.requestLog = [];
+      footballConfig.saveGlobalFootballState({ rateLimit: gs.rateLimit, requestLog: [] });
+
+      global.fetch = async () => {
+        const err = new Error('The operation was aborted');
+        err.name = 'AbortError';
+        throw err;
+      };
+
+      const resTimeout = await footballService.fetchClubFixtures('mancity');
+      assert.equal(resTimeout.success, false);
+      assert.equal(resTimeout.unavailableReason, 'FETCH_FAILED');
+    });
+
+    test('11i. Pengingat H (Persib) dan H-1 (Man City) tetap berfungsi dengan fixture rentang tanggal', async () => {
+      const now = Date.now();
+      const todayIso = footballService.getWibDateParts(now).isoDate;
+      const tomorrowIso = footballScheduler.getTomorrowDateWib(todayIso);
+
+      const persibToday = {
+        id: 'fx-persib-range-today',
+        clubKey: 'persib',
+        competition: { id: 800, name: 'BRI Liga 1 Indonesia' },
+        homeTeam: { name: 'Persib Bandung' },
+        awayTeam: { name: 'Barito Putera' },
+        kickOffUtc: `${todayIso}T12:00:00.000Z`,
+        venue: 'GBLA',
+        status: footballService.normalizeMatchStatus('NS')
+      };
+
+      const cityTomorrow = {
+        id: 'fx-city-range-tomorrow',
+        clubKey: 'mancity',
+        competition: { id: 39, name: 'Premier League' },
+        homeTeam: { name: 'Manchester City' },
+        awayTeam: { name: 'Arsenal' },
+        kickOffUtc: `${tomorrowIso}T16:30:00.000Z`,
+        venue: 'Etihad Stadium',
+        status: footballService.normalizeMatchStatus('NS')
+      };
+
+      const originalFetch = footballService.fetchClubFixtures;
+      try {
+        footballService.fetchClubFixtures = async (clubKey) => {
+          if (clubKey === 'persib') return footballService.createFixturesResult([persibToday]);
+          return footballService.createFixturesResult([cityTomorrow]);
+        };
+
+        const result = await footballScheduler.checkFootballForGuild(
+          { guilds: { cache: new Map([[TEST_GUILD_ID, mockGuild]]) } },
+          TEST_GUILD_ID,
+          { allowMock: true }
+        );
+
+        assert.ok(result.remindersSent >= 1, 'Pengingat H/H-1 harus terkirim');
+        assert.ok(footballConfig.isReminderSent(TEST_GUILD_ID, persibToday.id), 'Pengingat Persib hari H terkirim');
+        assert.ok(footballConfig.isReminderSent(TEST_GUILD_ID, cityTomorrow.id), 'Pengingat Man City H-1 terkirim');
+      } finally {
+        footballService.fetchClubFixtures = originalFetch;
+      }
+    });
+
+    test('11j. Active Match Watchlist memantau fixture hingga tuntas (FT) dan memicu laporan hasil', async () => {
+      const now = Date.now();
+      const todayIso = footballService.getWibDateParts(now).isoDate;
+
+      const finishedFixture = {
+        id: 'fx-range-ft-999',
+        clubKey: 'persib',
+        competition: { id: 800, name: 'BRI Liga 1 Indonesia', type: 'league', season: 2026 },
+        homeTeam: { name: 'Persib Bandung' },
+        awayTeam: { name: 'Semen Padang' },
+        kickOffUtc: `${todayIso}T08:00:00.000Z`,
+        venue: 'GBLA',
+        status: footballService.normalizeMatchStatus('FT'),
+        score: { home: 2, away: 0 },
+        events: [{ time: 30, player: 'Ciro Alves', type: 'Goal' }]
+      };
+
+      footballConfig.registerWatchlistFixture(finishedFixture, { allowMock: true });
+
+      const originalFetch = footballService.fetchClubFixtures;
+      const originalFetchDetails = footballService.fetchMatchDetails;
+      try {
+        footballService.fetchClubFixtures = async () => [];
+        footballService.fetchMatchDetails = async () => finishedFixture;
+
+        const result = await footballScheduler.checkFootballForGuild(
+          { guilds: { cache: new Map([[TEST_GUILD_ID, mockGuild]]) } },
+          TEST_GUILD_ID,
+          { allowMock: true }
+        );
+
+        assert.equal(result.reportsSent, 1, 'Laporan FT harus berhasil terkirim melalui Watchlist');
+        assert.ok(footballConfig.isReportSent(TEST_GUILD_ID, finishedFixture.id));
+      } finally {
+        footballService.fetchClubFixtures = originalFetch;
+        footballService.fetchMatchDetails = originalFetchDetails;
+      }
+    });
+
+    test('11k. Tidak ada perubahan terhadap konfigurasi server Discord', () => {
+      const template = templatesEngine.getTemplate('friends');
+      assert.ok(template, 'Template Friends & Hangout harus utuh');
+      assert.ok(template.categories.find(c => c.name === '📊 SERVER STATS'));
+      assert.ok(template.categories.find(c => c.name === '🎮 ACTIVITIES'));
+      assert.ok(template.roles.find(r => r.name === 'Administrator'));
+      assert.ok(template.roles.find(r => r.name === 'VIP'));
+    });
+  });
+
+  describe('12. Date Range Cache Isolation & Strict API Response Validation', () => {
+    beforeEach(() => {
+      footballService.clearFootballCache();
+      const gs = footballConfig.getGlobalFootballState();
+      gs.watchlist = {};
+      gs.sharedCache = {};
+      gs.requestLog = [];
+      footballConfig.saveGlobalFootballState({ watchlist: {}, sharedCache: {}, requestLog: [] });
+    });
+
+    test('12a. Dua rentang tanggal berbeda menghasilkan request API terpisah', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_iso_1';
+
+      const requestedUrls = [];
+      global.fetch = async (url) => {
+        requestedUrls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({ errors: {}, results: 0, response: [] })
+        };
+      };
+
+      await footballService.fetchClubFixtures('persib', { from: '2026-11-05', to: '2026-12-05' });
+      await footballService.fetchClubFixtures('persib', { from: '2026-11-06', to: '2026-12-06' });
+
+      assert.equal(requestedUrls.length, 2, 'Harus menghasilkan tepat 2 pemanggilan API terpisah');
+      assert.ok(requestedUrls[0].includes('from=2026-11-05'));
+      assert.ok(requestedUrls[1].includes('from=2026-11-06'));
+    });
+
+    test('12b. Hasil rentang pertama tidak digunakan untuk rentang kedua', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_iso_2';
+
+      const fixtureNov = {
+        fixture: { id: 1101, date: '2026-11-10T12:00:00.000Z', status: { short: 'NS' } },
+        league: { id: 800, name: 'BRI Liga 1' },
+        teams: { home: { name: 'Persib Bandung' }, away: { name: 'Arema FC' } },
+        goals: { home: null, away: null },
+        score: {}
+      };
+      const fixtureDec = {
+        fixture: { id: 1201, date: '2026-12-10T12:00:00.000Z', status: { short: 'NS' } },
+        league: { id: 800, name: 'BRI Liga 1' },
+        teams: { home: { name: 'Persib Bandung' }, away: { name: 'Persebaya' } },
+        goals: { home: null, away: null },
+        score: {}
+      };
+
+      global.fetch = async (url) => {
+        if (url.includes('from=2026-11-01')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map(),
+            json: async () => ({ errors: {}, results: 1, response: [fixtureNov] })
+          };
+        }
+        if (url.includes('from=2026-12-01')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map(),
+            json: async () => ({ errors: {}, results: 1, response: [fixtureDec] })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({ errors: {}, results: 0, response: [] })
+        };
+      };
+
+      const resNov = await footballService.fetchClubFixtures('persib', { from: '2026-11-01', to: '2026-11-30' });
+      assert.equal(resNov.data.length, 1);
+      assert.equal(resNov.data[0].id, '1101');
+
+      const resDec = await footballService.fetchClubFixtures('persib', { from: '2026-12-01', to: '2026-12-31' });
+      assert.equal(resDec.data.length, 1);
+      assert.equal(resDec.data[0].id, '1201', 'Rentang kedua harus mengembalikan fixture Desember, BUKAN fixture November dari cache');
+    });
+
+    test('12c. In-flight request berbeda rentang tanggal tidak saling berbagi promise', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_iso_3';
+
+      let fetchInvocations = 0;
+      global.fetch = async (url) => {
+        fetchInvocations++;
+        await new Promise(resolve => setTimeout(resolve, 30));
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({ errors: {}, results: 0, response: [] })
+        };
+      };
+
+      // Jalankan dua pemanggilan paralel dengan rentang tanggal berbeda
+      const p1 = footballService.fetchClubFixtures('persib', { from: '2026-11-05', to: '2026-12-05' });
+      const p2 = footballService.fetchClubFixtures('persib', { from: '2026-11-06', to: '2026-12-06' });
+
+      await Promise.all([p1, p2]);
+      assert.equal(fetchInvocations, 2, 'Dua request in-flight beda rentang harus memicu 2 request terpisah');
+    });
+
+    test('12d. Request dengan klub dan rentang tanggal sama tetap menggunakan single-flight', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_iso_4';
+
+      let fetchInvocations = 0;
+      global.fetch = async (url) => {
+        fetchInvocations++;
+        await new Promise(resolve => setTimeout(resolve, 30));
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            errors: {},
+            results: 1,
+            response: [{
+              fixture: { id: 5001, date: '2026-11-15T12:00:00.000Z', status: { short: 'NS' } },
+              league: { id: 800, name: 'BRI Liga 1' },
+              teams: { home: { name: 'Persib' }, away: { name: 'Persija' } },
+              goals: { home: null, away: null },
+              score: {}
+            }]
+          })
+        };
+      };
+
+      // Jalankan dua pemanggilan paralel dengan rentang tanggal SAMA persis
+      const p1 = footballService.fetchClubFixtures('persib', { from: '2026-11-05', to: '2026-12-05' });
+      const p2 = footballService.fetchClubFixtures('persib', { from: '2026-11-05', to: '2026-12-05' });
+
+      const [r1, r2] = await Promise.all([p1, p2]);
+      assert.equal(fetchInvocations, 1, 'Request bersamaan dengan rentang sama harus disatukan (single-flight)');
+      assert.equal(r1.data[0].id, '5001');
+      assert.equal(r2.data[0].id, '5001');
+    });
+
+    test('12e. Legacy cache tidak digunakan untuk mengembalikan hasil rentang yang tidak diketahui', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_iso_5';
+
+      // Masukkan cache lama pada key legacy tanpa rentang tanggal
+      const globalState = footballConfig.getGlobalFootballState();
+      globalState.sharedCache['fixtures:persib'] = {
+        data: [{
+          id: 'stale-legacy-fx-99',
+          clubKey: 'persib',
+          competition: { name: 'Legacy Old League' },
+          homeTeam: { name: 'Old Persib' },
+          awayTeam: { name: 'Old Opponent' },
+          kickOffUtc: '2026-11-01T12:00:00.000Z',
+          status: { short: 'NS' }
+        }],
+        cacheVersion: 'v2',
+        source: 'api-football',
+        fetchedAt: new Date().toISOString(),
+        expiresAt: Date.now() + 3600 * 1000
+      };
+      footballConfig.saveGlobalFootballState({ sharedCache: globalState.sharedCache });
+
+      let fetchCalled = false;
+      global.fetch = async () => {
+        fetchCalled = true;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            errors: {},
+            results: 1,
+            response: [{
+              fixture: { id: 7001, date: '2026-11-20T12:00:00.000Z', status: { short: 'NS' } },
+              league: { id: 800, name: 'BRI Liga 1' },
+              teams: { home: { name: 'Persib' }, away: { name: 'Madura' } },
+              goals: { home: null, away: null },
+              score: {}
+            }]
+          })
+        };
+      };
+
+      const result = await footballService.fetchClubFixtures('persib', { from: '2026-11-15', to: '2026-12-15' });
+      assert.equal(fetchCalled, true, 'Request rentang spesifik TIDAK boleh mengambil cache legacy');
+      assert.equal(result.data[0].id, '7001');
+      assert.notEqual(result.data[0].id, 'stale-legacy-fx-99');
+    });
+
+    test('12f. Persistent cache hanya digunakan jika key rentang tanggal cocok', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_iso_6';
+
+      const cachedFixture = {
+        id: 'persisted-fx-12f',
+        clubKey: 'persib',
+        source: 'api-football',
+        competition: { name: 'BRI Liga 1' },
+        homeTeam: { name: 'Persib' },
+        awayTeam: { name: 'PSM' },
+        kickOffUtc: '2026-11-18T12:00:00.000Z',
+        status: footballService.normalizeMatchStatus('NS')
+      };
+
+      // Simpan persistent cache dengan rangeKey spesifik
+      const targetRangeKey = 'fixtures:persib:2026-11-10:2026-12-10';
+      footballConfig.savePersistentSharedCache(targetRangeKey, {
+        data: [cachedFixture],
+        source: 'persistent-cache',
+        isMock: false,
+        fetchedAt: new Date().toISOString(),
+        expiresAt: Date.now() + 3600 * 1000,
+        startDate: '2026-11-10',
+        endDate: '2026-12-10'
+      });
+
+      let fetchCount = 0;
+      global.fetch = async () => {
+        fetchCount++;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({ errors: {}, results: 0, response: [] })
+        };
+      };
+
+      // Query 1: Rentang cocok persis -> menggunakan persistent cache (0 fetch)
+      const resHit = await footballService.fetchClubFixtures('persib', { from: '2026-11-10', to: '2026-12-10' });
+      assert.equal(fetchCount, 0, 'Rentang yang cocok harus langsung membaca persistent cache');
+      assert.equal(resHit.source, 'persistent-cache');
+      assert.equal(resHit.data[0].id, 'persisted-fx-12f');
+
+      // Query 2: Rentang berbeda -> harus memanggil API (1 fetch)
+      const resMiss = await footballService.fetchClubFixtures('persib', { from: '2026-11-11', to: '2026-12-11' });
+      assert.equal(fetchCount, 1, 'Rentang berbeda harus memicu API baru');
+      assert.equal(resMiss.resultsCount, 0);
+    });
+
+    test('12g. Respons Fixtures tanpa array response tidak dianggap sebagai hasil kosong yang valid', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_iso_7';
+
+      // Respons salah: objek tanpa properti 'response'
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({
+          get: 'fixtures',
+          results: 0
+          // response array sengaja hilang
+        })
+      });
+
+      const res = await footballService.fetchClubFixtures('persib', { from: '2026-11-05', to: '2026-12-05' });
+      assert.equal(res.success, false, 'Respons tanpa array response HARUS ditandai gagal');
+      assert.equal(res.unavailableReason, 'FETCH_FAILED');
+      assert.equal(res.httpStatus, 502);
+
+      // Pastikan TIDAK disimpan ke cache
+      const rangeKey = 'fixtures:persib:2026-11-05:2026-12-05';
+      assert.equal(footballConfig.getPersistentSharedCache(rangeKey), null, 'Kegagalan format provider tidak boleh dicache');
+    });
+
+    test('12h. Respons kosong yang valid tetap dapat di-cache sesuai TTL', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_iso_8';
+
+      // Respons sah: response adalah array kosong [] dan errors adalah {}
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({
+          get: 'fixtures',
+          errors: {},
+          results: 0,
+          response: []
+        })
+      });
+
+      const now = Date.now();
+      const res = await footballService.fetchClubFixtures('persib', { from: '2026-11-05', to: '2026-12-05' });
+      assert.equal(res.success, true, 'Hasil kosong sah dengan response: [] harus dianggap sukses');
+      assert.equal(res.data.length, 0);
+
+      const rangeKey = 'fixtures:persib:2026-11-05:2026-12-05';
+      const cached = footballConfig.getPersistentSharedCache(rangeKey);
+      assert.ok(cached, 'Hasil kosong sah harus tersimpan di persistent cache');
+      assert.equal(cached.startDate, '2026-11-05');
+      assert.equal(cached.endDate, '2026-12-05');
+      const ttlMs = cached.expiresAt - now;
+      assert.ok(ttlMs <= 16 * 60 * 1000, 'TTL hasil kosong sah harus ~15 menit');
+      assert.ok(ttlMs >= 14 * 60 * 1000);
     });
   });
 });
