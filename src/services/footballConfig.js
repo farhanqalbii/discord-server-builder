@@ -402,7 +402,9 @@ function isApiBudgetAvailable(requestType = 'REGULAR') {
         regularCount,
         priorityCount,
         totalCount,
-        mode: 'paused'
+        mode: 'paused',
+        rejectionType: 'RATE_LIMITED',
+        retryAfter: rl.resetAt
       };
     } else {
       // Backoff sudah kadaluarsa: pulihkan status rate limit
@@ -422,7 +424,8 @@ function isApiBudgetAvailable(requestType = 'REGULAR') {
         regularCount,
         priorityCount,
         totalCount,
-        mode: 'paused'
+        mode: 'paused',
+        rejectionType: 'PROVIDER_QUOTA_LOW'
       };
     }
   }
@@ -437,7 +440,8 @@ function isApiBudgetAvailable(requestType = 'REGULAR') {
       regularCount,
       priorityCount,
       totalCount,
-      mode: 'paused'
+      mode: 'paused',
+      rejectionType: 'TOTAL_BUDGET_EXHAUSTED'
     };
   }
 
@@ -451,7 +455,8 @@ function isApiBudgetAvailable(requestType = 'REGULAR') {
       regularCount,
       priorityCount,
       totalCount,
-      mode: 'critical'
+      mode: 'critical',
+      rejectionType: 'REGULAR_BUDGET_EXHAUSTED'
     };
   }
 
@@ -464,7 +469,8 @@ function isApiBudgetAvailable(requestType = 'REGULAR') {
       regularCount,
       priorityCount,
       totalCount,
-      mode: 'paused'
+      mode: 'paused',
+      rejectionType: 'PRIORITY_BUDGET_EXHAUSTED'
     };
   }
 
@@ -823,17 +829,21 @@ function updateRateLimitInfo(info = {}) {
 }
 
 /**
- * Mengambil status rate limit provider terkini
+ * Mengambil status rate limit provider terkini (murni read-only)
+ * TIDAK menulis persistent state meskipun rate limit sudah kedaluwarsa
  * @returns {object}
  */
 function getRateLimitInfo() {
   const global = getGlobalFootballState();
-  const rl = global.rateLimit;
-  if (rl && rl.isRateLimited && rl.resetAt && Date.now() >= rl.resetAt) {
-    rl.isRateLimited = false;
-    saveGlobalFootballState({ rateLimit: rl });
+  const rl = global.rateLimit || {};
+  if (rl.isRateLimited && rl.resetAt && Date.now() >= rl.resetAt) {
+    return {
+      ...rl,
+      isRateLimited: false,
+      isExpired: true
+    };
   }
-  return global.rateLimit;
+  return rl;
 }
 
 /**

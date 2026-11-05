@@ -448,7 +448,7 @@ function getProviderConfig() {
  */
 function syncProviderConfigInvalidation(providerCfg) {
   if (providerCfg && providerCfg.configured) {
-    const directKey = (process.env.FOOTBALL_API_KEY || '').trim();
+    const directKey = (process.env.FOOTBALL_API_KEY || process.env.API_FOOTBALL_KEY || '').trim();
     const rapidKey = (process.env.RAPIDAPI_KEY || '').trim();
     const key = providerCfg.provider === 'direct' ? directKey : (rapidKey || directKey);
     const changed = checkAndHandleConfigChange(providerCfg.provider, key, providerCfg.baseUrl, providerCfg.host);
@@ -1348,16 +1348,50 @@ async function fetchClubFixtures(clubKey, options = {}) {
     });
   }
 
-  // 6. Cek ketersediaan Budget Reguler sebelum memulai in-flight atau HTTP request
+  // 6. Cek ketersediaan Budget Reguler dan Global Provider Rate Limit
   const budget = isApiBudgetAvailable(false);
   if (!budget.allowed) {
+    if (budget.rejectionType === 'RATE_LIMITED' || isGlobalRateLimited()) {
+      const rl = getRateLimitInfo();
+      const resetTime = budget.retryAfter || rl.resetAt || (Date.now() + 60000);
+      const waitSec = Math.max(1, Math.ceil((resetTime - Date.now()) / 1000));
+      updateClubSyncState(club.key, {
+        lastAttemptAt: new Date().toISOString(),
+        syncStatus: 'IN_COOLDOWN',
+        syncStatusLabel: `Rate Limited Provider (HTTP 429, Backoff tersisa ${waitSec}s)`,
+        lastError: budget.reason,
+        failureCategory: 'RATE_LIMITED',
+        retryAfter: resetTime,
+        dateRange: `${startDate} s/d ${endDate}`
+      });
+      return createFixturesResult([], {
+        success: false,
+        source: 'none',
+        isMock: false,
+        error: budget.reason,
+        unavailableReason: 'RATE_LIMITED',
+        httpStatus: 429,
+        inCooldown: true,
+        retryAfter: resetTime,
+        resultsCount: 0
+      });
+    }
+
     const nextAvail = getNextBudgetAvailableAt(false);
+    const category = budget.rejectionType === 'TOTAL_BUDGET_EXHAUSTED'
+      ? 'TOTAL_BUDGET_EXHAUSTED'
+      : 'BUDGET_EXHAUSTED';
+    const label = budget.rejectionType === 'TOTAL_BUDGET_EXHAUSTED'
+      ? `Budget Total 24 Jam Habis (${budget.currentCount}/${MAX_ROLLING_REQUESTS})`
+      : 'Budget Reguler 24 Jam Tercapai (60/60)';
+
     updateClubSyncState(club.key, {
       lastAttemptAt: new Date().toISOString(),
       syncStatus: 'BUDGET_EXHAUSTED',
-      syncStatusLabel: 'Budget Reguler 24 Jam Tercapai (60/60)',
+      syncStatusLabel: label,
       lastError: budget.reason,
-      failureCategory: 'BUDGET_EXHAUSTED',
+      failureCategory: category,
+      retryAfter: nextAvail,
       dateRange: `${startDate} s/d ${endDate}`
     });
     return createFixturesResult([], {
@@ -1365,7 +1399,7 @@ async function fetchClubFixtures(clubKey, options = {}) {
       source: 'none',
       isMock: false,
       error: budget.reason,
-      unavailableReason: 'BUDGET_EXHAUSTED',
+      unavailableReason: category,
       httpStatus: 429,
       nextBudgetAvailableAt: nextAvail,
       resultsCount: 0

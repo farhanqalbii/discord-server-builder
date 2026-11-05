@@ -3318,5 +3318,142 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       assert.equal(globalBefore, globalAfter, 'Global state TIDAK BOLEH termutasi oleh subcommand status');
       assert.equal(guildBefore, guildAfter, 'Guild state TIDAK BOLEH termutasi oleh subcommand status');
     });
+
+    test('14i. Strict Read-Only Rate Limit Getter: status command dengan expired rate limit 0 fetch dan 0 mutasi disk', async () => {
+      const stateFilePath = path.join(__dirname, '../data/football-state.json');
+
+      // 1. Tetapkan isRateLimited: true dengan resetAt di masa lalu (sudah kedaluwarsa)
+      const pastResetAt = Date.now() - 60000;
+      footballConfig.saveGlobalFootballState({
+        rateLimit: {
+          isRateLimited: true,
+          resetAt: pastResetAt,
+          provider: 'API-Football',
+          mode: 'paused'
+        }
+      });
+
+      // 2. Ambil snapshot byte-for-byte dari file football-state.json
+      const snapBefore = fs.readFileSync(stateFilePath);
+
+      // 3. Mock fetch agar throw jika dipanggil
+      let fetchCalls = 0;
+      global.fetch = async () => {
+        fetchCalls++;
+        throw new Error('fetch() TIDAK BOLEH dipanggil selama /football-setup status');
+      };
+
+      // 4. Jalankan /football-setup status
+      const mockInteraction = {
+        options: {
+          getSubcommand: () => 'status'
+        },
+        guild: mockGuild,
+        deferReply: async () => {},
+        editReply: async (data) => {
+          assert.ok(data.embeds && data.embeds.length > 0, 'Embed status harus dikirim');
+          return data;
+        }
+      };
+
+      await footballSetupCmd.execute(mockInteraction);
+
+      // 5. Verifikasi 0 HTTP fetch
+      assert.equal(fetchCalls, 0, 'global.fetch TIDAK BOLEH dipanggil');
+
+      // 6. Verifikasi file football-state.json tetap identik byte-for-byte
+      const snapAfter = fs.readFileSync(stateFilePath);
+      assert.equal(Buffer.compare(snapBefore, snapAfter), 0, 'football-state.json harus tetap identik byte-for-byte');
+    });
+
+    test('14j. Fingerprint Direct API-Sports Credential Alias: mendukung API_FOOTBALL_KEY dan deteksi perubahan key', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      delete process.env.FOOTBALL_API_KEY;
+      process.env.API_FOOTBALL_KEY = 'alias_sports_key_alpha';
+
+      // Panggil checkProviderHealth untuk merekam fingerprint awal via syncProviderConfigInvalidation
+      let fetchCalls = 0;
+      global.fetch = async () => {
+        fetchCalls++;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            response: {
+              account: { firstname: 'Test' },
+              subscription: { active: true },
+              requests: { current: 10, limit_day: 100 }
+            }
+          })
+        };
+      };
+
+      await footballService.checkProviderHealth({ forceRefresh: true });
+
+      // Pasang failure cooldown
+      const testKey = 'failure:fixtures:persib:2026-11-05:2026-12-05';
+      footballConfig.setFailureCooldown(testKey, {
+        category: 'FETCH_FAILED',
+        retryAfter: Date.now() + 600000
+      });
+      assert.ok(footballConfig.getFailureCooldown(testKey), 'Failure cooldown harus aktif');
+
+      // Ubah credential via API_FOOTBALL_KEY alternatif kedua
+      process.env.API_FOOTBALL_KEY = 'alias_sports_key_beta';
+
+      await footballService.checkProviderHealth({ forceRefresh: true });
+
+      // Cooldown harus terhapus karena pergantian key terdeteksi
+      const cdAfter = footballConfig.getFailureCooldown(testKey);
+      assert.equal(cdAfter, null, 'Perubahan via API_FOOTBALL_KEY harus membersihkan failure cooldown');
+
+      // Pastikan raw key tidak pernah tersimpan di state
+      const globalState = footballConfig.getGlobalFootballState();
+      assert.ok(!JSON.stringify(globalState).includes('alias_sports_key_alpha'));
+      assert.ok(!JSON.stringify(globalState).includes('alias_sports_key_beta'));
+
+      // Bersihkan env alias
+      delete process.env.API_FOOTBALL_KEY;
+    });
+
+    test('14k. Klasifikasi Global Provider Rate Limit pada Fixture Discovery: kategori RATE_LIMITED, retryAfter akurat, 0 fetch, 0 requestLog', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_discovery_rate_limit';
+
+      const resetEpoch = Date.now() + 180000; // 3 menit ke depan
+      footballConfig.saveGlobalFootballState({
+        rateLimit: {
+          isRateLimited: true,
+          resetAt: resetEpoch,
+          provider: 'API-Football',
+          mode: 'paused'
+        }
+      });
+
+      const initialLogCount = footballConfig.getRollingRequestCount('TOTAL');
+
+      let fetchCalled = false;
+      global.fetch = async () => {
+        fetchCalled = true;
+        throw new Error('fetch() TIDAK BOLEH dipanggil saat provider rate limited');
+      };
+
+      const result = await footballService.fetchClubFixtures('persib');
+
+      assert.equal(result.success, false, 'Result success harus false saat rate limited');
+      assert.equal(result.unavailableReason, 'RATE_LIMITED', 'unavailableReason harus RATE_LIMITED');
+      assert.equal(result.inCooldown, true, 'inCooldown harus true');
+      assert.equal(result.retryAfter, resetEpoch, 'retryAfter harus persis sama dengan rateLimit.resetAt (bukan karangan)');
+      assert.equal(fetchCalled, false, 'global.fetch TIDAK BOLEH dipanggil');
+
+      const afterLogCount = footballConfig.getRollingRequestCount('TOTAL');
+      assert.equal(afterLogCount, initialLogCount, 'requestLog TIDAK BOLEH bertambah saat rate limited');
+
+      const persibState = footballConfig.getClubSyncState('persib');
+      assert.equal(persibState.syncStatus, 'IN_COOLDOWN', 'syncStatus harus IN_COOLDOWN');
+      assert.equal(persibState.failureCategory, 'RATE_LIMITED', 'failureCategory harus RATE_LIMITED');
+      assert.equal(persibState.retryAfter, resetEpoch, 'retryAfter pada clubSyncState harus persis resetEpoch');
+    });
   });
 });
