@@ -15,11 +15,15 @@ const { normalizeName } = require('../builders/matchingUtils');
 const {
   getGuildFootballConfig,
   saveGuildFootballConfig,
-  getGuildFootballState
+  getGuildFootballState,
+  getWatchlist,
+  getRollingRequestCount
 } = require('../services/footballConfig');
 const {
   CLUBS,
   getFootballApiStatus,
+  getProviderConfig,
+  checkProviderHealth,
   fetchClubFixtures,
   fetchStandings
 } = require('../services/footballService');
@@ -189,6 +193,13 @@ module.exports = {
 
     // A. SUBCOMMAND: STATUS
     if (subcommand === 'status') {
+      const providerCfg = getProviderConfig();
+      if (providerCfg.configured) {
+        try {
+          await checkProviderHealth();
+        } catch {}
+      }
+
       const apiStatus = getFootballApiStatus();
       const schedulerStatus = isSchedulerActive();
       const state = getGuildFootballState(guild.id);
@@ -201,21 +212,27 @@ module.exports = {
         const persibList = await fetchClubFixtures('persib', { allowMock: false });
         if (persibList && persibList.length > 0) {
           const next = persibList[0];
-          nextPersibText = `**${next.homeTeam.name}** vs **${next.awayTeam.name}**\n🏆 ${next.competition.name}\n📅 ${next.formattedDateId} (${next.timeWib})`;
+          const badge = next.status?.isLive ? '🔴 LIVE' : (next.status?.isFinished ? '🏁 Selesai' : '⏳ Terjadwal');
+          nextPersibText = `**${next.homeTeam.name}** vs **${next.awayTeam.name}** (${badge})\n🏆 ${next.competition.name}\n📅 ${next.formattedDateId} (${next.timeWib})`;
         } else if (persibList && persibList.success === false) {
-          nextPersibText = `⚠️ *Data jadwal belum tersedia (${persibList.unavailableReason || 'Koneksi API belum siap'})*`;
+          nextPersibText = persibList.unavailableReason === 'UNAUTHORIZED'
+            ? '⚠️ *API tidak berhasil diautentikasi. Jadwal pertandingan belum dapat diverifikasi.*'
+            : `⚠️ *Jadwal belum tersedia (${persibList.unavailableReason || 'Koneksi API bermasalah'})*`;
         } else {
-          nextPersibText = 'Tidak ada jadwal terdekat.';
+          nextPersibText = 'Sinkronisasi berhasil, tetapi provider tidak mengembalikan jadwal pada periode pencarian.';
         }
 
         const cityList = await fetchClubFixtures('mancity', { allowMock: false });
         if (cityList && cityList.length > 0) {
           const next = cityList[0];
-          nextCityText = `**${next.homeTeam.name}** vs **${next.awayTeam.name}**\n🏆 ${next.competition.name}\n📅 ${next.formattedDateId} (${next.timeWib})`;
+          const badge = next.status?.isLive ? '🔴 LIVE' : (next.status?.isFinished ? '🏁 Selesai' : '⏳ Terjadwal');
+          nextCityText = `**${next.homeTeam.name}** vs **${next.awayTeam.name}** (${badge})\n🏆 ${next.competition.name}\n📅 ${next.formattedDateId} (${next.timeWib})`;
         } else if (cityList && cityList.success === false) {
-          nextCityText = `⚠️ *Data jadwal belum tersedia (${cityList.unavailableReason || 'Koneksi API belum siap'})*`;
+          nextCityText = cityList.unavailableReason === 'UNAUTHORIZED'
+            ? '⚠️ *API tidak berhasil diautentikasi. Jadwal pertandingan belum dapat diverifikasi.*'
+            : `⚠️ *Jadwal belum tersedia (${cityList.unavailableReason || 'Koneksi API bermasalah'})*`;
         } else {
-          nextCityText = 'Tidak ada jadwal terdekat.';
+          nextCityText = 'Sinkronisasi berhasil, tetapi provider tidak mengembalikan jadwal pada periode pencarian.';
         }
       } catch (err) {
         nextPersibText = 'Gagal memuat jadwal terdekat.';
@@ -225,29 +242,51 @@ module.exports = {
       const remindersCount = Object.keys(state.remindersSent || {}).length;
       const reportsCount = Object.keys(state.reportsSent || {}).length;
 
-      const quotaText = apiStatus.requestsRemaining !== null
+      // Kuota provider: hanya tampilkan angka jika benar-benar terbaca dari header provider
+      const quotaText = apiStatus.requestsRemaining !== null && apiStatus.lastReadAt !== null
         ? `${apiStatus.requestsRemaining}/${apiStatus.requestsLimit || '100'} req (Mode: ${apiStatus.quotaMode || 'normal'})`
-        : 'Tidak Terpantau';
+        : 'Belum Tersinkronisasi';
+
+      const internalBudget = `${getRollingRequestCount()}/80 req (Rolling 24 Jam)`;
+
+      // Ringkasan Watchlist
+      const watchlist = getWatchlist();
+      const wlEntries = Object.values(watchlist);
+      const totalWatchlist = wlEntries.length;
+      const liveCount = wlEntries.filter(w => w.status?.isLive || w.state === 'LIVE').length;
+      const pendingReportCount = wlEntries.filter(w => w.state === 'FINAL_PENDING_REPORT').length;
+      const reportSentCount = wlEntries.filter(w => w.state === 'REPORT_SENT').length;
+      const watchlistText = `${totalWatchlist} Dipantau (${liveCount} LIVE • ${pendingReportCount} Pending Report • ${reportSentCount} Selesai)`;
+
+      const lastSyncText = apiStatus.lastSuccessfulSyncAt
+        ? new Date(apiStatus.lastSuccessfulSyncAt).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB'
+        : 'Belum Ada';
 
       const statusEmbed = new EmbedBuilder()
         .setColor(config.enabled ? SUCCESS_COLOR : WARNING_COLOR)
         .setTitle('⚽ Status Fitur Football Info (Persib & Man City)')
         .setDescription(
           `Pusat monitoring jadwal, pengingat otomatis, dan laporan hasil pertandingan sepak bola.\n\n` +
+          `**⚙️ Konfigurasi Sistem**\n` +
           `• **Status Fitur:** ${config.enabled ? '🟢 Aktif' : '🔴 Nonaktif'}\n` +
           `• **Channel Target:** ${configuredChannel ? `<#${configuredChannel.id}> (\`#${configuredChannel.name}\`)` : '⚠️ Belum Dikonfigurasi (Gunakan `/football-setup setup`)'}\n` +
           `• **Scheduler Bot:** ${schedulerStatus ? '🟢 Berjalan (Heartbeat 60s)' : '🟡 Nonaktif'}\n` +
-          `• **Waktu Pengingat:** **07.00 WIB** (Persib: Hari Pertandingan, Man City: H-1)\n` +
-          `• **Provider Data:** ${apiStatus.provider}\n` +
-          `• **Status Provider:** ${apiStatus.status}\n` +
-          `• **Sisa Kuota API:** ${quotaText}\n` +
-          `• **Riwayat Terkirim:** ${remindersCount} Pengingat • ${reportsCount} Laporan Hasil\n`
+          `• **Provider Terpilih:** ${apiStatus.provider}\n` +
+          `• **Kredensial API:** ${apiStatus.keyMasked ? 'Tersedia (' + apiStatus.keyMasked + ')' : 'Belum Dikonfigurasi'}\n\n` +
+          `**📡 Koneksi & Sinkronisasi**\n` +
+          `• **Status Koneksi API:** **${apiStatus.status}**\n` +
+          `• **Terakhir Sinkronisasi:** ${lastSyncText}\n` +
+          `• **Sisa Kuota Provider:** ${quotaText}\n` +
+          `• **Budget Internal Bot:** ${internalBudget}\n\n` +
+          `**📋 Active Match Watchlist**\n` +
+          `• **Status Pemantauan:** ${watchlistText}\n` +
+          `• **Riwayat Notifikasi:** ${remindersCount} Pengingat • ${reportsCount} Laporan Hasil\n`
         )
         .addFields(
           { name: '🔵 Jadwal Terdekat: Persib Bandung', value: nextPersibText, inline: false },
           { name: '🩵 Jadwal Terdekat: Manchester City', value: nextCityText, inline: false }
         )
-        .setFooter({ text: 'Discord Server Builder • Football Engine' })
+        .setFooter({ text: 'Discord Server Builder • Football Engine v2' })
         .setTimestamp();
 
       return interaction.editReply({ embeds: [statusEmbed] });

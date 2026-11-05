@@ -17,6 +17,7 @@ const STATE_FILE = path.join(DATA_DIR, 'football-state.json');
 const MAX_ROLLING_REQUESTS = 80;
 const RESERVED_PRIORITY_REQUESTS = 20;
 const ROLLING_WINDOW_MS = 24 * 60 * 60 * 1000; // 24 jam
+const CACHE_VERSION = 'v2';
 
 const DEFAULT_CONFIG = {
   enabled: false,
@@ -40,15 +41,22 @@ const DEFAULT_GLOBAL_STATE = {
   requestLog: [], // Array timestamp (epoch ms) request keluar 24 jam terakhir
   rateLimit: {
     provider: 'API-Football',
-    requestsLimit: 100,
-    requestsRemaining: 100,
+    requestsLimit: null,
+    requestsRemaining: null,
     lastReadAt: null,
     retryAfter: 0,
     resetAt: null,
     isRateLimited: false,
     mode: 'normal' // 'normal' | 'conserve' | 'critical' | 'paused'
   },
-  sharedCache: {}, // key -> { data, source, isMock, fetchedAt, expiresAt }
+  connectionHealth: {
+    status: 'unverified', // 'unverified' | 'connected' | 'unauthorized' | 'rate_limited' | 'unavailable' | 'ambiguous' | 'invalid_provider' | 'no_credentials'
+    lastCheckedAt: null,
+    lastSuccessfulSyncAt: null,
+    lastError: null,
+    provider: null
+  },
+  sharedCache: {}, // key -> { data, source, isMock, fetchedAt, expiresAt, cacheVersion }
   fingerprints: {}, // fingerprint -> fixtureId
   watchlist: {}     // fixtureId -> WatchlistEntry
 };
@@ -348,7 +356,46 @@ function getRateLimitInfo() {
 }
 
 /**
+ * Mengambil status kesehatan koneksi provider terkini
+ * @returns {object}
+ */
+function getConnectionHealth() {
+  const global = getGlobalFootballState();
+  return global.connectionHealth || {
+    status: 'unverified',
+    lastCheckedAt: null,
+    lastSuccessfulSyncAt: null,
+    lastError: null,
+    provider: null
+  };
+}
+
+/**
+ * Memperbarui status kesehatan koneksi provider
+ * @param {object} updates
+ * @returns {object}
+ */
+function updateConnectionHealth(updates = {}) {
+  const global = getGlobalFootballState();
+  const current = global.connectionHealth || {
+    status: 'unverified',
+    lastCheckedAt: null,
+    lastSuccessfulSyncAt: null,
+    lastError: null,
+    provider: null
+  };
+  global.connectionHealth = {
+    ...current,
+    ...updates,
+    lastCheckedAt: new Date().toISOString()
+  };
+  saveGlobalFootballState({ connectionHealth: global.connectionHealth });
+  return global.connectionHealth;
+}
+
+/**
  * Mengambil entry shared cache persisten
+ * Mengharuskan kecocokan CACHE_VERSION untuk mengabaikan cache lama/rusak tanpa menghapus state lain.
  * @param {string} key
  * @returns {object|null}
  */
@@ -356,6 +403,10 @@ function getPersistentSharedCache(key) {
   const global = getGlobalFootballState();
   const entry = global.sharedCache[key];
   if (!entry) return null;
+  // Periksa versi cache untuk membuang cache lama yang tidak kompatibel
+  if (entry.cacheVersion !== CACHE_VERSION) {
+    return null;
+  }
   // Cek masa berlaku
   if (entry.expiresAt && Date.now() > entry.expiresAt) {
     return null; // Expired
@@ -364,13 +415,17 @@ function getPersistentSharedCache(key) {
 }
 
 /**
- * Menyimpan entry shared cache persisten
+ * Menyimpan entry shared cache persisten dengan namespace CACHE_VERSION
  * @param {string} key
  * @param {object} entry - { data, source, isMock, fetchedAt, expiresAt }
  */
 function savePersistentSharedCache(key, entry) {
   const global = getGlobalFootballState();
-  global.sharedCache[key] = entry;
+  const entryWithVersion = {
+    ...entry,
+    cacheVersion: CACHE_VERSION
+  };
+  global.sharedCache[key] = entryWithVersion;
   saveGlobalFootballState({ sharedCache: global.sharedCache });
 }
 
@@ -773,6 +828,7 @@ module.exports = {
   DEFAULT_CONFIG,
   DEFAULT_STATE,
   DEFAULT_GLOBAL_STATE,
+  CACHE_VERSION,
   MAX_ROLLING_REQUESTS,
   RESERVED_PRIORITY_REQUESTS,
   ROLLING_WINDOW_MS,
@@ -788,6 +844,8 @@ module.exports = {
   isApiBudgetAvailable,
   updateRateLimitInfo,
   getRateLimitInfo,
+  getConnectionHealth,
+  updateConnectionHealth,
   getPersistentSharedCache,
   savePersistentSharedCache,
   getWibDateString,

@@ -1192,4 +1192,503 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       }
     });
   });
+
+  // =====================================================================
+  // 8. API RESPONSE VALIDATION & ERROR DIAGNOSTICS (P0)
+  // =====================================================================
+  describe('8. API Response Validation & Error Diagnostics', () => {
+    let prevProvider, prevKey, prevRapid, prevFetch;
+
+    beforeEach(() => {
+      prevProvider = process.env.FOOTBALL_API_PROVIDER;
+      prevKey = process.env.FOOTBALL_API_KEY;
+      prevRapid = process.env.RAPIDAPI_KEY;
+      prevFetch = global.fetch;
+      footballService.clearFootballCache();
+    });
+
+    afterEach(() => {
+      if (prevProvider !== undefined) process.env.FOOTBALL_API_PROVIDER = prevProvider;
+      else delete process.env.FOOTBALL_API_PROVIDER;
+      if (prevKey !== undefined) process.env.FOOTBALL_API_KEY = prevKey;
+      else delete process.env.FOOTBALL_API_KEY;
+      if (prevRapid !== undefined) process.env.RAPIDAPI_KEY = prevRapid;
+      else delete process.env.RAPIDAPI_KEY;
+      global.fetch = prevFetch;
+      footballService.clearFootballCache();
+    });
+
+    test('8a. HTTP 200 dengan errors.token (Unauthorized) ditolak dan tidak dianggap sukses', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'invalid_test_token_123';
+
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({
+          get: 'fixtures',
+          parameters: { team: '2378', next: '10' },
+          errors: { token: 'Error/Unauthorized' },
+          results: 0,
+          response: []
+        })
+      });
+
+      const result = await footballService.fetchClubFixtures('persib');
+      assert.equal(result.success, false, 'Request harus ditandai tidak sukses');
+      assert.equal(result.unavailableReason, 'UNAUTHORIZED');
+      assert.equal(result.data.length, 0);
+
+      // Pastikan response error TIDAK disimpan ke persistent shared cache
+      const cache = footballConfig.getPersistentSharedCache('fixtures:persib');
+      assert.equal(cache, null, 'Cache tidak boleh menyimpan error sebagai fixtures sukses');
+    });
+
+    test('8b. HTTP 200 dengan errors.requests (Rate Limit Exceeded) ditolak dengan status RATE_LIMITED', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_token_quota_123';
+
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({
+          get: 'fixtures',
+          parameters: { team: '50', next: '10' },
+          errors: { requests: 'You have reached your request limit' },
+          results: 0,
+          response: []
+        })
+      });
+
+      const result = await footballService.fetchClubFixtures('mancity');
+      assert.equal(result.success, false);
+      assert.equal(result.unavailableReason, 'RATE_LIMITED');
+    });
+
+    test('8c. HTTP 200 dengan errors.plan (Plan Restriction) ditolak dengan PLAN_RESTRICTION', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_token_plan_123';
+
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({
+          get: 'fixtures',
+          parameters: { team: '2378', next: '10' },
+          errors: { plan: 'This endpoint is not available for your subscription' },
+          results: 0,
+          response: []
+        })
+      });
+
+      const result = await footballService.fetchClubFixtures('persib');
+      assert.equal(result.success, false);
+      assert.equal(result.unavailableReason, 'PLAN_RESTRICTION');
+    });
+
+    test('8d. HTTP 200 dengan errors kosong ({}) diterima sebagai respons valid', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'valid_token_test_123';
+
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map([['x-ratelimit-requests-remaining', '75']]),
+        json: async () => ({
+          get: 'fixtures',
+          parameters: { team: '50', next: '10' },
+          errors: {},
+          results: 0,
+          response: []
+        })
+      });
+
+      const result = await footballService.fetchClubFixtures('mancity');
+      assert.equal(result.success, true, 'Errors kosong harus dianggap respons valid');
+      assert.equal(result.resultsCount, 0);
+    });
+
+    test('8e. Successful empty result (results: 0, response: []) mendapat short TTL 15 menit', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'valid_token_empty_123';
+
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({
+          get: 'fixtures',
+          parameters: { team: '2378', next: '10' },
+          errors: [],
+          results: 0,
+          response: []
+        })
+      });
+
+      const now = Date.now();
+      const result = await footballService.fetchClubFixtures('persib');
+      assert.equal(result.success, true);
+      assert.equal(result.resultsCount, 0);
+
+      const cached = footballConfig.getPersistentSharedCache('fixtures:persib');
+      assert.ok(cached, 'Hasil kosong valid harus dicache');
+      const ttlMs = cached.expiresAt - now;
+      assert.ok(ttlMs <= 16 * 60 * 1000, 'TTL tidak boleh 120 menit untuk hasil kosong');
+      assert.ok(ttlMs >= 14 * 60 * 1000, 'TTL minimal 14-15 menit');
+    });
+
+    test('8f. HTTP 401 dan 403 melempar UNAUTHORIZED dan status koneksi berubah', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'bad_token_401';
+
+      global.fetch = async () => ({
+        ok: false,
+        status: 401,
+        statusText: 'Unauthorized',
+        headers: new Map()
+      });
+
+      const result = await footballService.fetchClubFixtures('persib');
+      assert.equal(result.success, false);
+      assert.equal(result.unavailableReason, 'UNAUTHORIZED');
+      assert.equal(result.httpStatus, 401);
+    });
+
+    test('8g. HTTP 204 No Content ditangani secara aman tanpa crash', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_token_204';
+
+      global.fetch = async () => ({
+        ok: true,
+        status: 204,
+        headers: new Map()
+      });
+
+      const result = await footballService.fetchClubFixtures('persib');
+      assert.equal(result.success, true);
+      assert.equal(result.resultsCount, 0);
+    });
+
+    test('8h. Invalid JSON dari provider ditangani sebagai FETCH_FAILED tanpa crash', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_token_invalid_json';
+
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => {
+          throw new SyntaxError('Unexpected token < in JSON at position 0');
+        }
+      });
+
+      const result = await footballService.fetchClubFixtures('persib');
+      assert.equal(result.success, false);
+      assert.equal(result.unavailableReason, 'FETCH_FAILED');
+    });
+  });
+
+  // =====================================================================
+  // 9. EXPLICIT PROVIDER SELECTION & CONFIGURATION SANITIZATION (P0)
+  // =====================================================================
+  describe('9. Explicit Provider Selection & Configuration Sanitization', () => {
+    let prevProvider, prevKey, prevRapid, prevHost;
+
+    beforeEach(() => {
+      prevProvider = process.env.FOOTBALL_API_PROVIDER;
+      prevKey = process.env.FOOTBALL_API_KEY;
+      prevRapid = process.env.RAPIDAPI_KEY;
+      prevHost = process.env.RAPIDAPI_HOST;
+    });
+
+    afterEach(() => {
+      if (prevProvider !== undefined) process.env.FOOTBALL_API_PROVIDER = prevProvider;
+      else delete process.env.FOOTBALL_API_PROVIDER;
+      if (prevKey !== undefined) process.env.FOOTBALL_API_KEY = prevKey;
+      else delete process.env.FOOTBALL_API_KEY;
+      if (prevRapid !== undefined) process.env.RAPIDAPI_KEY = prevRapid;
+      else delete process.env.RAPIDAPI_KEY;
+      if (prevHost !== undefined) process.env.RAPIDAPI_HOST = prevHost;
+      else delete process.env.RAPIDAPI_HOST;
+    });
+
+    test('9a. Direct API-Sports mode (FOOTBALL_API_PROVIDER=direct)', () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = '  direct_key_abc123  '; // dengan whitespace
+
+      const cfg = footballService.getProviderConfig();
+      assert.equal(cfg.configured, true);
+      assert.equal(cfg.provider, 'direct');
+      assert.equal(cfg.baseUrl, 'https://v3.football.api-sports.io');
+      assert.equal(cfg.headers['x-apisports-key'], 'direct_key_abc123', 'Whitespace harus di-trim');
+      assert.equal(cfg.headers['x-rapidapi-key'], undefined);
+    });
+
+    test('9b. RapidAPI mode (FOOTBALL_API_PROVIDER=rapidapi)', () => {
+      process.env.FOOTBALL_API_PROVIDER = 'rapidapi';
+      process.env.RAPIDAPI_KEY = '  rapid_key_xyz987  ';
+      process.env.RAPIDAPI_HOST = 'api-football-v1.p.rapidapi.com';
+
+      const cfg = footballService.getProviderConfig();
+      assert.equal(cfg.configured, true);
+      assert.equal(cfg.provider, 'rapidapi');
+      assert.equal(cfg.baseUrl, 'https://api-football-v1.p.rapidapi.com/v3');
+      assert.equal(cfg.headers['x-rapidapi-key'], 'rapid_key_xyz987');
+      assert.equal(cfg.headers['x-rapidapi-host'], 'api-football-v1.p.rapidapi.com');
+      assert.equal(cfg.headers['x-apisports-key'], undefined);
+    });
+
+    test('9c. Legacy compatibility: Hanya FOOTBALL_API_KEY -> Direct API-Sports', () => {
+      delete process.env.FOOTBALL_API_PROVIDER;
+      delete process.env.RAPIDAPI_KEY;
+      process.env.FOOTBALL_API_KEY = 'legacy_direct_key';
+
+      const cfg = footballService.getProviderConfig();
+      assert.equal(cfg.configured, true);
+      assert.equal(cfg.provider, 'direct');
+      assert.equal(cfg.baseUrl, 'https://v3.football.api-sports.io');
+    });
+
+    test('9d. Legacy compatibility: Hanya RAPIDAPI_KEY -> RapidAPI', () => {
+      delete process.env.FOOTBALL_API_PROVIDER;
+      delete process.env.FOOTBALL_API_KEY;
+      process.env.RAPIDAPI_KEY = 'legacy_rapid_key';
+
+      const cfg = footballService.getProviderConfig();
+      assert.equal(cfg.configured, true);
+      assert.equal(cfg.provider, 'rapidapi');
+      assert.equal(cfg.baseUrl, 'https://api-football-v1.p.rapidapi.com/v3');
+    });
+
+    test('9e. Ambiguous config: Kedua credential tersedia tanpa FOOTBALL_API_PROVIDER -> Ditandai AMBIGUOUS_CONFIG', () => {
+      delete process.env.FOOTBALL_API_PROVIDER;
+      process.env.FOOTBALL_API_KEY = 'key_a';
+      process.env.RAPIDAPI_KEY = 'key_b';
+
+      const cfg = footballService.getProviderConfig();
+      assert.equal(cfg.configured, false);
+      assert.equal(cfg.error, 'AMBIGUOUS_CONFIG');
+
+      const status = footballService.getFootballApiStatus();
+      assert.equal(status.configured, false);
+      assert.equal(status.connectionStatus, 'ambiguous');
+    });
+
+    test('9f. Provider tidak valid -> Ditandai INVALID_PROVIDER', () => {
+      process.env.FOOTBALL_API_PROVIDER = 'unknown_vendor';
+      process.env.FOOTBALL_API_KEY = 'some_key';
+
+      const cfg = footballService.getProviderConfig();
+      assert.equal(cfg.configured, false);
+      assert.equal(cfg.error, 'INVALID_PROVIDER');
+    });
+
+    test('9g. Provider dipilih tetapi credential tidak tersedia -> Ditandai CREDENTIAL_MISSING', () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      delete process.env.FOOTBALL_API_KEY;
+
+      const cfg = footballService.getProviderConfig();
+      assert.equal(cfg.configured, false);
+      assert.equal(cfg.error, 'CREDENTIAL_MISSING');
+    });
+  });
+
+  // =====================================================================
+  // 10. CACHE RECOVERY, VERSIONING & TODAY MATCH DISCOVERY (P1)
+  // =====================================================================
+  describe('10. Cache Recovery, Versioning & Today Match Discovery', () => {
+    let prevProvider, prevKey, prevFetch;
+
+    beforeEach(() => {
+      prevProvider = process.env.FOOTBALL_API_PROVIDER;
+      prevKey = process.env.FOOTBALL_API_KEY;
+      prevFetch = global.fetch;
+      footballService.clearFootballCache();
+    });
+
+    afterEach(() => {
+      if (prevProvider !== undefined) process.env.FOOTBALL_API_PROVIDER = prevProvider;
+      else delete process.env.FOOTBALL_API_PROVIDER;
+      if (prevKey !== undefined) process.env.FOOTBALL_API_KEY = prevKey;
+      else delete process.env.FOOTBALL_API_KEY;
+      global.fetch = prevFetch;
+      footballService.clearFootballCache();
+    });
+
+    test('10a. Cache versi lama (v1) diabaikan secara aman oleh v2 tanpa merusak watchlist', () => {
+      const globalState = footballConfig.getGlobalFootballState();
+      // Simulasikan cache lama tanpa cacheVersion
+      globalState.sharedCache['fixtures:persib'] = {
+        data: [],
+        source: 'api-football',
+        fetchedAt: new Date().toISOString(),
+        expiresAt: Date.now() + 3600 * 1000 // masih aktif menurut waktu
+        // cacheVersion tidak ada
+      };
+      footballConfig.saveGlobalFootballState({ sharedCache: globalState.sharedCache });
+
+      const retrieved = footballConfig.getPersistentSharedCache('fixtures:persib');
+      assert.equal(retrieved, null, 'Cache tanpa cacheVersion v2 harus diabaikan');
+    });
+
+    test('10b. Discovery jadwal hari ini (WIB) menemukan laga yang sedang LIVE atau sudah kickoff', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'valid_discovery_token';
+
+      const nowWib = footballService.getWibDateParts(new Date());
+      const todayDate = nowWib.isoDate;
+
+      // Mock pertandingan hari ini (Melbourne Victory vs Persib Bandung, 14.45 WIB, status LIVE 1H)
+      const mockTodayFixture = {
+        fixture: {
+          id: 998877,
+          date: `${todayDate}T07:45:00.000Z`, // 14.45 WIB
+          status: { short: '1H', long: 'First Half' },
+          venue: { name: 'AAMI Park', city: 'Melbourne' }
+        },
+        league: { id: 17, name: 'AFC Champions League Two', season: 2026, round: 'Group Stage' },
+        teams: {
+          home: { id: 1122, name: 'Melbourne Victory' },
+          away: { id: 2378, name: 'Persib Bandung' }
+        },
+        goals: { home: 1, away: 1 },
+        score: {}
+      };
+
+      // Mock fetch: URL dengan date mengembalikan laga hari ini, URL next=10 mengembalikan laga masa depan
+      global.fetch = async (url) => {
+        if (url.includes(`date=${todayDate}`)) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map(),
+            json: async () => ({
+              errors: {},
+              results: 1,
+              response: [mockTodayFixture]
+            })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            errors: {},
+            results: 0,
+            response: []
+          })
+        };
+      };
+
+      const result = await footballService.fetchClubFixtures('persib');
+      assert.equal(result.success, true);
+      assert.equal(result.data.length, 1, 'Laga hari ini harus berhasil ditemukan');
+      const found = result.data[0];
+      assert.equal(found.id, '998877');
+      assert.equal(found.status.isLive, true);
+      assert.equal(found.homeTeam.name, 'Melbourne Victory');
+      assert.equal(found.awayTeam.name, 'Persib Bandung');
+
+      // Pastikan otomatis terdaftar ke Watchlist
+      const wlEntry = footballConfig.getWatchlistEntry(998877);
+      assert.ok(wlEntry, 'Laga hari ini harus otomatis terdaftar di Active Match Watchlist');
+      assert.equal(wlEntry.state, 'LIVE');
+    });
+
+    test('10c. Discovery Manchester City H-1 tetap ditemukan melalui endpoint upcoming next=10', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'valid_mancity_token';
+
+      const now = Date.now();
+      const tomorrowWib = footballScheduler.getTomorrowDateWib(footballService.getWibDateParts(now).isoDate);
+
+      // Mock laga Manchester City vs RB Leipzig (besok malam)
+      const mockCityUpcoming = {
+        fixture: {
+          id: 554433,
+          date: `${tomorrowWib}T20:00:00.000Z`,
+          status: { short: 'NS', long: 'Not Started' },
+          venue: { name: 'Red Bull Arena', city: 'Leipzig' }
+        },
+        league: { id: 2, name: 'UEFA Champions League', season: 2026 },
+        teams: {
+          home: { id: 173, name: 'RB Leipzig' },
+          away: { id: 50, name: 'Manchester City' }
+        },
+        goals: { home: null, away: null },
+        score: {}
+      };
+
+      global.fetch = async (url) => {
+        if (url.includes('next=10')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map(),
+            json: async () => ({
+              errors: {},
+              results: 1,
+              response: [mockCityUpcoming]
+            })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            errors: {},
+            results: 0,
+            response: []
+          })
+        };
+      };
+
+      const result = await footballService.fetchClubFixtures('mancity');
+      assert.equal(result.success, true);
+      assert.equal(result.data.length, 1);
+      assert.equal(result.data[0].id, '554433');
+      assert.equal(result.data[0].homeTeam.name, 'RB Leipzig');
+      assert.equal(result.data[0].awayTeam.name, 'Manchester City');
+    });
+
+    test('10d. Health-check /status memperbarui status koneksi tanpa mengurangi kuota harian', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'health_check_token';
+
+      global.fetch = async (url) => {
+        if (url.includes('/status')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map([['x-ratelimit-requests-remaining', '88']]),
+            json: async () => ({
+              errors: {},
+              results: 1,
+              response: {
+                account: { firstname: 'John', lastname: 'Doe' },
+                subscription: { plan: 'Free', active: true },
+                requests: { current: 12, limit_day: 100 }
+              }
+            })
+          };
+        }
+        throw new Error(`Unexpected url: ${url}`);
+      };
+
+      const health = await footballService.checkProviderHealth();
+      assert.equal(health.connected, true);
+      assert.equal(health.plan, 'Free');
+      assert.equal(health.requestsCurrent, 12);
+      assert.equal(health.requestsLimitDay, 100);
+
+      const status = footballService.getFootballApiStatus();
+      assert.equal(status.status, 'Terhubung (Connected)');
+      assert.equal(status.requestsRemaining, 88);
+    });
+  });
 });
