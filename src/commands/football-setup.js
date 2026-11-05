@@ -17,7 +17,8 @@ const {
   saveGuildFootballConfig,
   getGuildFootballState,
   getWatchlist,
-  getRollingRequestCount
+  getRollingRequestCount,
+  getClubSyncState
 } = require('../services/footballConfig');
 const {
   CLUBS,
@@ -191,63 +192,117 @@ module.exports = {
     const config = getGuildFootballConfig(guild.id);
     const me = guild.members?.me;
 
-    // A. SUBCOMMAND: STATUS
+    // A. SUBCOMMAND: STATUS (Strictly Read-Only — Tidak memanggil external fetch/provider)
     if (subcommand === 'status') {
-      const providerCfg = getProviderConfig();
-      if (providerCfg.configured) {
-        try {
-          await checkProviderHealth();
-        } catch {}
-      }
-
       const apiStatus = getFootballApiStatus();
       const schedulerStatus = isSchedulerActive();
-      const state = getGuildFootballState(guild.id);
+      const state = getGuildFootballState(guild.id) || {};
       const configuredChannel = config.channelId ? guild.channels.cache.get(config.channelId) : null;
 
-      let nextPersibText = 'Memuat jadwal...';
-      let nextCityText = 'Memuat jadwal...';
+      const persibSync = getClubSyncState('persib');
+      const citySync = getClubSyncState('mancity');
 
-      try {
-        const persibList = await fetchClubFixtures('persib', { allowMock: false });
-        if (persibList && persibList.length > 0) {
-          const next = persibList[0];
-          const badge = next.status?.isLive ? '🔴 LIVE' : (next.status?.isFinished ? '🏁 Selesai' : '⏳ Terjadwal');
-          nextPersibText = `**${next.homeTeam.name}** vs **${next.awayTeam.name}** (${badge})\n🏆 ${next.competition.name}\n📅 ${next.formattedDateId} (${next.timeWib})`;
-        } else if (persibList && persibList.success === false) {
-          nextPersibText = persibList.unavailableReason === 'UNAUTHORIZED'
-            ? '⚠️ *API tidak berhasil diautentikasi. Jadwal pertandingan belum dapat diverifikasi.*'
-            : `⚠️ *Jadwal belum tersedia (${persibList.unavailableReason || 'Koneksi API bermasalah'})*`;
-        } else {
-          nextPersibText = 'Sinkronisasi berhasil, tetapi provider tidak mengembalikan jadwal pada periode pencarian.';
-        }
+      // Ambil jadwal dari cache lokal guild (state.fixturesCache) tanpa memicu fetch eksternal
+      const cachedFixtures = Array.isArray(state.fixturesCache) ? state.fixturesCache : [];
+      const persibFixtures = cachedFixtures.filter(f => f.clubKey === 'persib');
+      const cityFixtures = cachedFixtures.filter(f => f.clubKey === 'mancity');
 
-        const cityList = await fetchClubFixtures('mancity', { allowMock: false });
-        if (cityList && cityList.length > 0) {
-          const next = cityList[0];
-          const badge = next.status?.isLive ? '🔴 LIVE' : (next.status?.isFinished ? '🏁 Selesai' : '⏳ Terjadwal');
-          nextCityText = `**${next.homeTeam.name}** vs **${next.awayTeam.name}** (${badge})\n🏆 ${next.competition.name}\n📅 ${next.formattedDateId} (${next.timeWib})`;
-        } else if (cityList && cityList.success === false) {
-          nextCityText = cityList.unavailableReason === 'UNAUTHORIZED'
-            ? '⚠️ *API tidak berhasil diautentikasi. Jadwal pertandingan belum dapat diverifikasi.*'
-            : `⚠️ *Jadwal belum tersedia (${cityList.unavailableReason || 'Koneksi API bermasalah'})*`;
-        } else {
-          nextCityText = 'Sinkronisasi berhasil, tetapi provider tidak mengembalikan jadwal pada periode pencarian.';
-        }
-      } catch (err) {
-        nextPersibText = 'Gagal memuat jadwal terdekat.';
-        nextCityText = 'Gagal memuat jadwal terdekat.';
+      let nextPersibText = '⚪ Belum ada data sinkronisasi jadwal.';
+      if (persibFixtures.length > 0) {
+        const next = persibFixtures[0];
+        const badge = next.status?.isLive ? '🔴 LIVE' : (next.status?.isFinished ? '🏁 Selesai' : '⏳ Terjadwal');
+        const syncTimeLabel = persibSync?.lastSuccessfulSyncAt
+          ? new Date(persibSync.lastSuccessfulSyncAt).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB'
+          : 'Data Cache Sebelumnya';
+        nextPersibText = `**${next.homeTeam?.name || 'Persib'}** vs **${next.awayTeam?.name || 'Lawan'}** (${badge})\n🏆 ${next.competition?.name || 'Kompetisi'}\n📅 ${next.formattedDateId || next.kickOffUtc} (${next.timeWib || ''})\n*(Data Terakhir Diketahui: ${syncTimeLabel})*`;
+      } else if (persibSync && persibSync.syncStatus === 'IN_COOLDOWN') {
+        const waitSec = Math.max(1, Math.ceil(((persibSync.retryAfter || Date.now()) - Date.now()) / 1000));
+        nextPersibText = `⚠️ *Jadwal dalam cooldown (${persibSync.failureCategory || 'Backoff'}). Retry otomatis dalam ${waitSec} detik.*`;
+      } else if (persibSync && persibSync.syncStatus === 'BUDGET_EXHAUSTED') {
+        nextPersibText = `⚠️ *Sinkronisasi ditunda: Budget reguler 24 jam tercapai (60/60).*`;
+      } else if (persibSync && persibSync.syncStatus === 'FAILED') {
+        nextPersibText = `⚠️ *Sinkronisasi terakhir gagal (${persibSync.lastError || persibSync.failureCategory || 'Koneksi API bermasalah'}).*`;
+      } else if (persibSync && persibSync.syncStatus === 'EMPTY_SUCCESS') {
+        nextPersibText = 'ℹ️ *Sinkronisasi berhasil, tetapi provider tidak mengembalikan jadwal pada periode pencarian.*';
+      }
+
+      let nextCityText = '⚪ Belum ada data sinkronisasi jadwal.';
+      if (cityFixtures.length > 0) {
+        const next = cityFixtures[0];
+        const badge = next.status?.isLive ? '🔴 LIVE' : (next.status?.isFinished ? '🏁 Selesai' : '⏳ Terjadwal');
+        const syncTimeLabel = citySync?.lastSuccessfulSyncAt
+          ? new Date(citySync.lastSuccessfulSyncAt).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB'
+          : 'Data Cache Sebelumnya';
+        nextCityText = `**${next.homeTeam?.name || 'Manchester City'}** vs **${next.awayTeam?.name || 'Lawan'}** (${badge})\n🏆 ${next.competition?.name || 'Kompetisi'}\n📅 ${next.formattedDateId || next.kickOffUtc} (${next.timeWib || ''})\n*(Data Terakhir Diketahui: ${syncTimeLabel})*`;
+      } else if (citySync && citySync.syncStatus === 'IN_COOLDOWN') {
+        const waitSec = Math.max(1, Math.ceil(((citySync.retryAfter || Date.now()) - Date.now()) / 1000));
+        nextCityText = `⚠️ *Jadwal dalam cooldown (${citySync.failureCategory || 'Backoff'}). Retry otomatis dalam ${waitSec} detik.*`;
+      } else if (citySync && citySync.syncStatus === 'BUDGET_EXHAUSTED') {
+        nextCityText = `⚠️ *Sinkronisasi ditunda: Budget reguler 24 jam tercapai (60/60).*`;
+      } else if (citySync && citySync.syncStatus === 'FAILED') {
+        nextCityText = `⚠️ *Sinkronisasi terakhir gagal (${citySync.lastError || citySync.failureCategory || 'Koneksi API bermasalah'}).*`;
+      } else if (citySync && citySync.syncStatus === 'EMPTY_SUCCESS') {
+        nextCityText = 'ℹ️ *Sinkronisasi berhasil, tetapi provider tidak mengembalikan jadwal pada periode pencarian.*';
       }
 
       const remindersCount = Object.keys(state.remindersSent || {}).length;
       const reportsCount = Object.keys(state.reportsSent || {}).length;
 
-      // Kuota provider: hanya tampilkan angka jika benar-benar terbaca dari header provider
-      const quotaText = apiStatus.requestsRemaining !== null && apiStatus.lastReadAt !== null
-        ? `${apiStatus.requestsRemaining}/${apiStatus.requestsLimit || '100'} req (Mode: ${apiStatus.quotaMode || 'normal'})`
-        : 'Belum Tersinkronisasi';
+      // 1. Provider Connectivity
+      let connDisplay = '⚪ Belum Diverifikasi (Not Verified)';
+      if (apiStatus.connectionStatus === 'connected') {
+        connDisplay = '🟢 Terhubung (Connected)';
+      } else if (apiStatus.connectionStatus === 'unauthorized') {
+        connDisplay = '🔴 Tidak Diizinkan (Unauthorized)';
+      } else if (apiStatus.connectionStatus === 'rate_limited') {
+        connDisplay = '🟡 Rate Limited (Dibatasi Provider)';
+      } else if (apiStatus.connectionStatus === 'unavailable') {
+        connDisplay = '🔴 Tidak Tersedia (Unavailable)';
+      }
 
-      const internalBudget = `${getRollingRequestCount()}/80 req (Rolling 24 Jam)`;
+      // 2. Fixture Synchronization
+      const lastSyncText = apiStatus.lastSuccessfulSyncAt
+        ? new Date(apiStatus.lastSuccessfulSyncAt).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB'
+        : 'Belum Ada';
+
+      let syncDisplay = '⚪ Belum Pernah Tersinkronisasi (Never Synced)';
+      if (apiStatus.syncStatus === 'SUCCESS') {
+        syncDisplay = `🟢 Berhasil Tersinkronisasi (${lastSyncText})`;
+      } else if (apiStatus.syncStatus === 'IN_COOLDOWN') {
+        const cooldownEntries = Object.values(apiStatus.activeCooldowns || {});
+        const first = cooldownEntries[0];
+        const waitSec = first ? Math.ceil((first.retryAfter - Date.now()) / 1000) : 0;
+        syncDisplay = `🟡 Sedang Dalam Cooldown (${first?.category || 'Backoff'} - ${Math.max(1, waitSec)}s tersisa)`;
+      } else if (apiStatus.syncStatus === 'FAILED') {
+        syncDisplay = `🔴 Gagal Sinkronisasi (${apiStatus.lastError || 'Terjadi Kesalahan'})`;
+      }
+
+      // 3. Scheduler Status
+      let schedulerDisplay = '🔴 Nonaktif';
+      if (schedulerStatus) {
+        if (apiStatus.regularBudgetCount >= 60) {
+          const availText = apiStatus.nextRegularBudgetAvailableAt
+            ? new Date(apiStatus.nextRegularBudgetAvailableAt).toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB'
+            : 'Menunggu rolling 24h';
+          schedulerDisplay = `🟡 Berjalan — Discovery Terjeda Budget (Tersedia lagi: ${availText})`;
+        } else if (apiStatus.syncStatus === 'IN_COOLDOWN') {
+          schedulerDisplay = `🟡 Berjalan — Discovery Terjeda Backoff Cooldown`;
+        } else {
+          schedulerDisplay = '🟢 Berjalan Normal (Heartbeat 60s)';
+        }
+      }
+
+      // 4. Budget & Quota Breakdown
+      const providerQuotaText = apiStatus.requestsRemaining !== null && apiStatus.lastReadAt !== null
+        ? `${apiStatus.requestsRemaining}/${apiStatus.requestsLimit || '100'} req (Mode: ${apiStatus.quotaMode || 'normal'})`
+        : 'Belum Terverifikasi';
+
+      const regNextText = apiStatus.nextRegularBudgetAvailableAt && apiStatus.regularBudgetCount >= 60
+        ? ` (Tersedia lagi: ${new Date(apiStatus.nextRegularBudgetAvailableAt).toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta' })} WIB)`
+        : '';
+      const regBudgetText = `${apiStatus.regularBudgetCount || 0}/60 req${apiStatus.regularBudgetCount >= 60 ? ` ⚠️ Penuh${regNextText}` : ''}`;
+      const prioBudgetText = `${apiStatus.priorityBudgetCount || 0}/20 req (Khusus Laporan Pertandingan)`;
+      const healthCheckText = `${apiStatus.healthCheckCount || 0} check/24 jam (Terisolasi dari Budget)`;
 
       // Ringkasan Watchlist
       const watchlist = getWatchlist();
@@ -258,10 +313,6 @@ module.exports = {
       const reportSentCount = wlEntries.filter(w => w.state === 'REPORT_SENT').length;
       const watchlistText = `${totalWatchlist} Dipantau (${liveCount} LIVE • ${pendingReportCount} Pending Report • ${reportSentCount} Selesai)`;
 
-      const lastSyncText = apiStatus.lastSuccessfulSyncAt
-        ? new Date(apiStatus.lastSuccessfulSyncAt).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB'
-        : 'Belum Ada';
-
       const statusEmbed = new EmbedBuilder()
         .setColor(config.enabled ? SUCCESS_COLOR : WARNING_COLOR)
         .setTitle('⚽ Status Fitur Football Info (Persib & Man City)')
@@ -270,14 +321,19 @@ module.exports = {
           `**⚙️ Konfigurasi Sistem**\n` +
           `• **Status Fitur:** ${config.enabled ? '🟢 Aktif' : '🔴 Nonaktif'}\n` +
           `• **Channel Target:** ${configuredChannel ? `<#${configuredChannel.id}> (\`#${configuredChannel.name}\`)` : '⚠️ Belum Dikonfigurasi (Gunakan `/football-setup setup`)'}\n` +
-          `• **Scheduler Bot:** ${schedulerStatus ? '🟢 Berjalan (Heartbeat 60s)' : '🟡 Nonaktif'}\n` +
+          `• **Scheduler Bot:** ${schedulerDisplay}\n` +
           `• **Provider Terpilih:** ${apiStatus.provider}\n` +
           `• **Kredensial API:** ${apiStatus.keyMasked ? 'Tersedia (' + apiStatus.keyMasked + ')' : 'Belum Dikonfigurasi'}\n\n` +
-          `**📡 Koneksi & Sinkronisasi**\n` +
-          `• **Status Koneksi API:** **${apiStatus.status}**\n` +
-          `• **Terakhir Sinkronisasi:** ${lastSyncText}\n` +
-          `• **Sisa Kuota Provider:** ${quotaText}\n` +
-          `• **Budget Internal Bot:** ${internalBudget}\n\n` +
+          `**📡 Provider Connectivity (Endpoint /status)**\n` +
+          `• **Status Koneksi API:** **${connDisplay}**\n` +
+          `• **Sisa Kuota Provider:** ${providerQuotaText}\n\n` +
+          `**🔄 Fixture Synchronization (Jadwal Pertandingan)**\n` +
+          `• **Status Sinkronisasi:** **${syncDisplay}**\n` +
+          `• **Terakhir Sinkronisasi Berhasil:** ${lastSyncText}\n\n` +
+          `**📊 Penggunaan Budget Internal Bot**\n` +
+          `• **Budget Reguler:** ${regBudgetText}\n` +
+          `• **Cadangan Match Report:** ${prioBudgetText}\n` +
+          `• **Health-Check Activity:** ${healthCheckText}\n\n` +
           `**📋 Active Match Watchlist**\n` +
           `• **Status Pemantauan:** ${watchlistText}\n` +
           `• **Riwayat Notifikasi:** ${remindersCount} Pengingat • ${reportsCount} Laporan Hasil\n`

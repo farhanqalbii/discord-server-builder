@@ -7,6 +7,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const logger = require('../utils/logger');
 
 const DATA_DIR = path.join(process.cwd(), 'data');
@@ -15,8 +16,12 @@ const STATE_FILE = path.join(DATA_DIR, 'football-state.json');
 
 // Kuota rolling 24 jam aplikasi
 const MAX_ROLLING_REQUESTS = 80;
+const MAX_REGULAR_REQUESTS = 60;
 const RESERVED_PRIORITY_REQUESTS = 20;
 const ROLLING_WINDOW_MS = 24 * 60 * 60 * 1000; // 24 jam
+const FAILURE_RETENTION_MS = 2 * 60 * 60 * 1000; // 2 jam retensi riwayat kegagalan untuk backoff bertingkat
+const MAX_HEALTH_CHECK_LOGS = 100;
+const MAX_FAILURE_COOLDOWNS = 50;
 const CACHE_VERSION = 'v2';
 
 const DEFAULT_CONFIG = {
@@ -38,7 +43,8 @@ const DEFAULT_STATE = {
 };
 
 const DEFAULT_GLOBAL_STATE = {
-  requestLog: [], // Array timestamp (epoch ms) request keluar 24 jam terakhir
+  requestLog: [], // Array entri { timestamp: number, type: 'REGULAR'|'PRIORITY', metadata?: object } atau number (legacy)
+  healthCheckLog: [], // Array timestamp (epoch ms) health check /status 24 jam terakhir (terisolasi)
   rateLimit: {
     provider: 'API-Football',
     requestsLimit: null,
@@ -56,6 +62,34 @@ const DEFAULT_GLOBAL_STATE = {
     lastError: null,
     provider: null
   },
+  clubSyncState: {
+    persib: {
+      clubKey: 'persib',
+      lastAttemptAt: null,
+      lastSuccessfulSyncAt: null,
+      syncStatus: 'NEVER_SYNCED',
+      syncStatusLabel: 'Belum Pernah Tersinkronisasi',
+      lastError: null,
+      failureCategory: null,
+      retryAfter: null,
+      dateRange: null,
+      fixturesCount: 0
+    },
+    mancity: {
+      clubKey: 'mancity',
+      lastAttemptAt: null,
+      lastSuccessfulSyncAt: null,
+      syncStatus: 'NEVER_SYNCED',
+      syncStatusLabel: 'Belum Pernah Tersinkronisasi',
+      lastError: null,
+      failureCategory: null,
+      retryAfter: null,
+      dateRange: null,
+      fixturesCount: 0
+    }
+  },
+  failureCooldowns: {}, // failureKey -> { key, clubKey, startDate, endDate, category, reason, consecutiveFailures, cooldownMs, firstFailedAt, lastFailedAt, retryAfter, httpStatus }
+  lastConfigFingerprint: null,
   sharedCache: {}, // key -> { data, source, isMock, fetchedAt, expiresAt, cacheVersion }
   fingerprints: {}, // fingerprint -> fixtureId
   watchlist: {}     // fixtureId -> WatchlistEntry
@@ -198,10 +232,27 @@ function getGlobalFootballState() {
       ...DEFAULT_GLOBAL_STATE.rateLimit,
       ...(existingGlobal.rateLimit || {})
     },
+    connectionHealth: {
+      ...DEFAULT_GLOBAL_STATE.connectionHealth,
+      ...(existingGlobal.connectionHealth || {})
+    },
+    clubSyncState: {
+      persib: {
+        ...DEFAULT_GLOBAL_STATE.clubSyncState.persib,
+        ...((existingGlobal.clubSyncState && existingGlobal.clubSyncState.persib) || {})
+      },
+      mancity: {
+        ...DEFAULT_GLOBAL_STATE.clubSyncState.mancity,
+        ...((existingGlobal.clubSyncState && existingGlobal.clubSyncState.mancity) || {})
+      }
+    },
     sharedCache: { ...(existingGlobal.sharedCache || {}) },
     fingerprints: { ...(existingGlobal.fingerprints || {}) },
     watchlist: { ...(existingGlobal.watchlist || {}) },
-    requestLog: Array.isArray(existingGlobal.requestLog) ? [...existingGlobal.requestLog] : []
+    failureCooldowns: { ...(existingGlobal.failureCooldowns || {}) },
+    lastConfigFingerprint: existingGlobal.lastConfigFingerprint || null,
+    requestLog: Array.isArray(existingGlobal.requestLog) ? [...existingGlobal.requestLog] : [],
+    healthCheckLog: Array.isArray(existingGlobal.healthCheckLog) ? [...existingGlobal.healthCheckLog] : []
   };
 }
 
@@ -219,65 +270,145 @@ function saveGlobalFootballState(newGlobalState = {}) {
       ...currentGlobal.rateLimit,
       ...(newGlobalState.rateLimit || {})
     },
-    sharedCache: {
-      ...currentGlobal.sharedCache,
-      ...(newGlobalState.sharedCache || {})
+    connectionHealth: {
+      ...currentGlobal.connectionHealth,
+      ...(newGlobalState.connectionHealth || {})
     },
-    fingerprints: {
-      ...currentGlobal.fingerprints,
-      ...(newGlobalState.fingerprints || {})
-    },
-    watchlist: {
-      ...currentGlobal.watchlist,
-      ...(newGlobalState.watchlist || {})
-    }
+    clubSyncState: newGlobalState.clubSyncState !== undefined
+      ? {
+          ...currentGlobal.clubSyncState,
+          ...newGlobalState.clubSyncState
+        }
+      : currentGlobal.clubSyncState,
+    sharedCache: newGlobalState.sharedCache !== undefined
+      ? newGlobalState.sharedCache
+      : currentGlobal.sharedCache,
+    fingerprints: newGlobalState.fingerprints !== undefined
+      ? newGlobalState.fingerprints
+      : currentGlobal.fingerprints,
+    watchlist: newGlobalState.watchlist !== undefined
+      ? newGlobalState.watchlist
+      : currentGlobal.watchlist,
+    failureCooldowns: newGlobalState.failureCooldowns !== undefined
+      ? newGlobalState.failureCooldowns
+      : currentGlobal.failureCooldowns,
+    lastConfigFingerprint: newGlobalState.lastConfigFingerprint !== undefined
+      ? newGlobalState.lastConfigFingerprint
+      : currentGlobal.lastConfigFingerprint,
+    requestLog: newGlobalState.requestLog !== undefined
+      ? newGlobalState.requestLog
+      : currentGlobal.requestLog,
+    healthCheckLog: newGlobalState.healthCheckLog !== undefined
+      ? newGlobalState.healthCheckLog
+      : currentGlobal.healthCheckLog
   };
   saveAllFootballStates(states);
 }
 
 /**
- * Membersihkan request log lama (> 24 jam) dan mencatat request baru
+ * Normalisasi entri request log (mendukung format objek bertipe dan format legacy angka timestamp)
+ * @param {number|object} entry
+ * @returns {{ timestamp: number, type: 'REGULAR'|'PRIORITY', isLegacy: boolean, metadata: object } | null}
  */
-function recordOutboundApiRequest() {
+function normalizeLogEntry(entry) {
+  if (typeof entry === 'number' && !isNaN(entry)) {
+    return { timestamp: entry, type: 'REGULAR', isLegacy: true, metadata: {} };
+  }
+  if (entry && typeof entry.timestamp === 'number' && !isNaN(entry.timestamp)) {
+    return {
+      timestamp: entry.timestamp,
+      type: entry.type === 'PRIORITY' ? 'PRIORITY' : 'REGULAR',
+      isLegacy: false,
+      metadata: entry.metadata || {}
+    };
+  }
+  return null;
+}
+
+/**
+ * Membersihkan request log lama (> 24 jam) dan mencatat request baru bertipe REGULAR atau PRIORITY
+ * @param {'REGULAR'|'PRIORITY'|boolean} [requestType='REGULAR']
+ * @param {object} [metadata={}]
+ */
+function recordOutboundApiRequest(requestType = 'REGULAR', metadata = {}) {
   const global = getGlobalFootballState();
   const now = Date.now();
   const cutoff = now - ROLLING_WINDOW_MS;
-  const filtered = global.requestLog.filter(ts => ts > cutoff);
-  filtered.push(now);
+  const filtered = (global.requestLog || []).filter(entry => {
+    const norm = normalizeLogEntry(entry);
+    return norm && norm.timestamp > cutoff;
+  });
+
+  const normalizedType = (requestType === true || requestType === 'PRIORITY') ? 'PRIORITY' : 'REGULAR';
+  filtered.push({
+    timestamp: now,
+    type: normalizedType,
+    metadata: {
+      ...metadata,
+      recordedAt: new Date().toISOString()
+    }
+  });
+
   saveGlobalFootballState({ requestLog: filtered });
 }
 
 /**
- * Mengambil total request dalam 24 jam terakhir
+ * Mengambil total request dalam 24 jam terakhir berdasarkan tipe (REGULAR, PRIORITY, atau TOTAL)
+ * @param {'REGULAR'|'PRIORITY'|'TOTAL'|boolean|null} [requestType=null]
  * @returns {number}
  */
-function getRollingRequestCount() {
+function getRollingRequestCount(requestType = null) {
   const global = getGlobalFootballState();
   const cutoff = Date.now() - ROLLING_WINDOW_MS;
-  return global.requestLog.filter(ts => ts > cutoff).length;
+  const activeEntries = (global.requestLog || [])
+    .map(normalizeLogEntry)
+    .filter(norm => norm && norm.timestamp > cutoff);
+
+  if (requestType === 'REGULAR' || requestType === false) {
+    return activeEntries.filter(e => e.type === 'REGULAR').length;
+  }
+  if (requestType === 'PRIORITY' || requestType === true) {
+    return activeEntries.filter(e => e.type === 'PRIORITY').length;
+  }
+  // null / 'TOTAL' / undefined: Total keseluruhan request aktif
+  return activeEntries.length;
 }
 
 /**
  * Memeriksa apakah budget request API masih mencukupi
- * @param {boolean} [isPriority=false] - Apakah request bersifat kritis (match report / match detail)
- * @returns {{ allowed: boolean, reason: string|null, currentCount: number, limit: number, mode: string }}
+ * Mendukung pembagian kuota ketat: 60 REGULAR, 20 PRIORITY, 80 TOTAL
+ * @param {'REGULAR'|'PRIORITY'|boolean} [requestType='REGULAR'] - Tipe request atau boolean isPriority
+ * @returns {{ allowed: boolean, reason: string|null, currentCount: number, limit: number, regularCount: number, priorityCount: number, totalCount: number, mode: string }}
  */
-function isApiBudgetAvailable(isPriority = false) {
+function isApiBudgetAvailable(requestType = 'REGULAR') {
   const global = getGlobalFootballState();
   const now = Date.now();
-  const count = getRollingRequestCount();
+  const isPriority = requestType === true || requestType === 'PRIORITY';
+
+  const regularCount = getRollingRequestCount('REGULAR');
+  const priorityCount = getRollingRequestCount('PRIORITY');
+  const totalCount = getRollingRequestCount('TOTAL');
   const rl = global.rateLimit;
 
   // 1. Cek jika sedang berstatus HTTP 429 atau backoff aktif
-  if (rl.isRateLimited && rl.resetAt && now < rl.resetAt) {
-    const waitSec = Math.ceil((rl.resetAt - now) / 1000);
-    return {
-      allowed: false,
-      reason: `Rate limit aktif (Backoff hingga ${waitSec} detik ke depan)`,
-      currentCount: count,
-      limit: MAX_ROLLING_REQUESTS,
-      mode: 'paused'
-    };
+  if (rl.isRateLimited && rl.resetAt) {
+    if (now < rl.resetAt) {
+      const waitSec = Math.ceil((rl.resetAt - now) / 1000);
+      return {
+        allowed: false,
+        reason: `Rate limit provider aktif (Backoff hingga ${waitSec} detik ke depan)`,
+        currentCount: isPriority ? priorityCount : regularCount,
+        limit: isPriority ? RESERVED_PRIORITY_REQUESTS : MAX_REGULAR_REQUESTS,
+        regularCount,
+        priorityCount,
+        totalCount,
+        mode: 'paused'
+      };
+    } else {
+      // Backoff sudah kadaluarsa: pulihkan status rate limit
+      rl.isRateLimited = false;
+      saveGlobalFootballState({ rateLimit: rl });
+    }
   }
 
   // 2. Cek sisa kuota dari response header provider
@@ -286,38 +417,377 @@ function isApiBudgetAvailable(isPriority = false) {
       return {
         allowed: false,
         reason: `Kuota provider tersisa sangat sedikit (${rl.requestsRemaining}). Request non-prioritas ditunda.`,
-        currentCount: count,
-        limit: MAX_ROLLING_REQUESTS,
+        currentCount: regularCount,
+        limit: MAX_REGULAR_REQUESTS,
+        regularCount,
+        priorityCount,
+        totalCount,
         mode: 'paused'
       };
     }
   }
 
-  // 3. Cek batas rolling 24 jam aplikasi
-  const limitForRequest = isPriority
-    ? MAX_ROLLING_REQUESTS
-    : (MAX_ROLLING_REQUESTS - RESERVED_PRIORITY_REQUESTS);
-
-  if (count >= limitForRequest) {
+  // 3. Cek batas gabungan total 80 request
+  if (totalCount >= MAX_ROLLING_REQUESTS) {
     return {
       allowed: false,
-      reason: isPriority
-        ? `Budget 24 jam habis (${count}/${MAX_ROLLING_REQUESTS} request).`
-        : `Budget reguler tercapai (${count}/${limitForRequest}). Menyisakan ${RESERVED_PRIORITY_REQUESTS} request untuk match report penting.`,
-      currentCount: count,
-      limit: limitForRequest,
-      mode: isPriority ? 'paused' : 'critical'
+      reason: `Budget total 24 jam habis (${totalCount}/${MAX_ROLLING_REQUESTS} request).`,
+      currentCount: totalCount,
+      limit: MAX_ROLLING_REQUESTS,
+      regularCount,
+      priorityCount,
+      totalCount,
+      mode: 'paused'
     };
   }
 
-  const mode = count > 50 ? 'conserve' : 'normal';
+  // 4. Cek batas per jenis request
+  if (!isPriority && regularCount >= MAX_REGULAR_REQUESTS) {
+    return {
+      allowed: false,
+      reason: `Budget reguler tercapai (${regularCount}/${MAX_REGULAR_REQUESTS}). Menyisakan ${RESERVED_PRIORITY_REQUESTS} request untuk match report penting.`,
+      currentCount: regularCount,
+      limit: MAX_REGULAR_REQUESTS,
+      regularCount,
+      priorityCount,
+      totalCount,
+      mode: 'critical'
+    };
+  }
+
+  if (isPriority && priorityCount >= RESERVED_PRIORITY_REQUESTS) {
+    return {
+      allowed: false,
+      reason: `Budget prioritas match report habis (${priorityCount}/${RESERVED_PRIORITY_REQUESTS}).`,
+      currentCount: priorityCount,
+      limit: RESERVED_PRIORITY_REQUESTS,
+      regularCount,
+      priorityCount,
+      totalCount,
+      mode: 'paused'
+    };
+  }
+
+  const mode = totalCount > 50 ? 'conserve' : 'normal';
   return {
     allowed: true,
     reason: null,
-    currentCount: count,
-    limit: MAX_ROLLING_REQUESTS,
+    currentCount: isPriority ? priorityCount : regularCount,
+    limit: isPriority ? RESERVED_PRIORITY_REQUESTS : MAX_REGULAR_REQUESTS,
+    regularCount,
+    priorityCount,
+    totalCount,
     mode
   };
+}
+
+/**
+ * Mencatat aktivitas health-check secara terpisah tanpa mengurangi requestLog regular/priority
+ */
+function recordHealthCheckActivity() {
+  const global = getGlobalFootballState();
+  const now = Date.now();
+  const cutoff = now - ROLLING_WINDOW_MS;
+  let filtered = (global.healthCheckLog || []).filter(ts => ts > cutoff);
+  filtered.push(now);
+  if (filtered.length > MAX_HEALTH_CHECK_LOGS) {
+    filtered = filtered.slice(filtered.length - MAX_HEALTH_CHECK_LOGS);
+  }
+  saveGlobalFootballState({ healthCheckLog: filtered });
+}
+
+/**
+ * Mengambil total health-check dalam 24 jam terakhir
+ * @returns {number}
+ */
+function getHealthCheckCount() {
+  const global = getGlobalFootballState();
+  const cutoff = Date.now() - ROLLING_WINDOW_MS;
+  return (global.healthCheckLog || []).filter(ts => ts > cutoff).length;
+}
+
+/**
+ * Menghitung waktu (epoch ms) ketika request berikutnya dapat dilakukan
+ * berdasarkan expiry timestamp tertua dalam rolling 24 jam.
+ * @param {'REGULAR'|'PRIORITY'|boolean} [requestType='REGULAR']
+ * @returns {number|null} Epoch ms atau null jika saat ini budget tersedia
+ */
+function getNextBudgetAvailableAt(requestType = 'REGULAR') {
+  const global = getGlobalFootballState();
+  const now = Date.now();
+  const isPriority = requestType === true || requestType === 'PRIORITY';
+  const cutoff = now - ROLLING_WINDOW_MS;
+
+  const activeEntries = (global.requestLog || [])
+    .map(normalizeLogEntry)
+    .filter(norm => norm && norm.timestamp > cutoff);
+
+  const regularCount = activeEntries.filter(e => e.type === 'REGULAR').length;
+  const priorityCount = activeEntries.filter(e => e.type === 'PRIORITY').length;
+  const totalCount = activeEntries.length;
+
+  let regTarget = null;
+  let prioTarget = null;
+  let totalTarget = null;
+
+  if (!isPriority && regularCount >= MAX_REGULAR_REQUESTS) {
+    const sorted = activeEntries.filter(e => e.type === 'REGULAR').map(e => e.timestamp).sort((a, b) => a - b);
+    const dropIndex = regularCount - MAX_REGULAR_REQUESTS;
+    if (sorted[dropIndex]) regTarget = sorted[dropIndex] + ROLLING_WINDOW_MS;
+  }
+
+  if (isPriority && priorityCount >= RESERVED_PRIORITY_REQUESTS) {
+    const sorted = activeEntries.filter(e => e.type === 'PRIORITY').map(e => e.timestamp).sort((a, b) => a - b);
+    const dropIndex = priorityCount - RESERVED_PRIORITY_REQUESTS;
+    if (sorted[dropIndex]) prioTarget = sorted[dropIndex] + ROLLING_WINDOW_MS;
+  }
+
+  if (totalCount >= MAX_ROLLING_REQUESTS) {
+    const sorted = activeEntries.map(e => e.timestamp).sort((a, b) => a - b);
+    const dropIndex = totalCount - MAX_ROLLING_REQUESTS;
+    if (sorted[dropIndex]) totalTarget = sorted[dropIndex] + ROLLING_WINDOW_MS;
+  }
+
+  const targets = [];
+  if (isPriority && prioTarget) targets.push(prioTarget);
+  if (!isPriority && regTarget) targets.push(regTarget);
+  if (totalTarget) targets.push(totalTarget);
+
+  if (targets.length === 0) return null;
+  return Math.max(...targets);
+}
+
+/**
+ * Mengambil record riwayat kegagalan jika masih dalam retention window
+ * @param {string} key
+ * @returns {object|null}
+ */
+function getFailureRecord(key) {
+  if (!key) return null;
+  const global = getGlobalFootballState();
+  const entry = global.failureCooldowns?.[key];
+  if (!entry) return null;
+  const now = Date.now();
+  const lastFailed = entry.lastFailedAt || entry.failedAt || 0;
+  if (now - lastFailed > FAILURE_RETENTION_MS) {
+    return null; // Kadaluarsa di luar masa retensi
+  }
+  return entry;
+}
+
+/**
+ * Memeriksa apakah cooldown aktif untuk key tertentu
+ * @param {string} key
+ * @returns {boolean}
+ */
+function isFailureCooldownActive(key) {
+  if (!key) return false;
+  const record = getFailureRecord(key);
+  return Boolean(record && typeof record.retryAfter === 'number' && record.retryAfter > Date.now());
+}
+
+/**
+ * Mengambil status failure cooldown untuk key tertentu
+ * @param {string} key
+ * @returns {object|null}
+ */
+function getFailureCooldown(key) {
+  if (!key) return null;
+  const record = getFailureRecord(key);
+  if (!record) return null;
+  return {
+    ...record,
+    inCooldown: typeof record.retryAfter === 'number' && record.retryAfter > Date.now()
+  };
+}
+
+/**
+ * Menyimpan failure cooldown ke persistent state dengan backoff meningkat
+ * @param {string} key
+ * @param {object} data
+ */
+function setFailureCooldown(key, data) {
+  if (!key || !data) return;
+  const global = getGlobalFootballState();
+  const cooldowns = { ...(global.failureCooldowns || {}) };
+  const now = Date.now();
+
+  // Bersihkan record yang sudah melewati masa retensi
+  for (const [k, v] of Object.entries(cooldowns)) {
+    const lastTime = v?.lastFailedAt || v?.failedAt || 0;
+    if (!v || (now - lastTime > FAILURE_RETENTION_MS)) {
+      delete cooldowns[k];
+    }
+  }
+
+  // Jaga ukuran maksimum agar tidak membesar tanpa batas
+  const keys = Object.keys(cooldowns);
+  if (keys.length >= MAX_FAILURE_COOLDOWNS) {
+    const oldestKey = keys.sort((a, b) => (cooldowns[a]?.lastFailedAt || 0) - (cooldowns[b]?.lastFailedAt || 0))[0];
+    if (oldestKey) delete cooldowns[oldestKey];
+  }
+
+  const prevRecord = getFailureRecord(key);
+  const consecutiveFailures = (prevRecord?.consecutiveFailures || 0) + 1;
+
+  cooldowns[key] = {
+    ...data,
+    key,
+    consecutiveFailures,
+    firstFailedAt: prevRecord?.firstFailedAt || now,
+    lastFailedAt: now,
+    updatedAt: new Date().toISOString()
+  };
+
+  saveGlobalFootballState({ failureCooldowns: cooldowns });
+}
+
+/**
+ * Menghapus failure cooldown untuk key tertentu (misal setelah fetch sukses)
+ * @param {string} key
+ */
+function deleteFailureCooldown(key) {
+  if (!key) return;
+  const global = getGlobalFootballState();
+  if (global.failureCooldowns && global.failureCooldowns[key]) {
+    const updated = { ...global.failureCooldowns };
+    delete updated[key];
+    saveGlobalFootballState({ failureCooldowns: updated });
+  }
+}
+
+/**
+ * Menghapus seluruh atau sebagian failure cooldown (misal saat konfigurasi diubah atau untuk reset)
+ * @param {Function} [predicate]
+ */
+function clearFailureCooldowns(predicate = null) {
+  const global = getGlobalFootballState();
+  if (!global.failureCooldowns) return;
+  if (!predicate) {
+    saveGlobalFootballState({ failureCooldowns: {} });
+    return;
+  }
+  const filtered = {};
+  for (const [k, v] of Object.entries(global.failureCooldowns)) {
+    if (!predicate(k, v)) {
+      filtered[k] = v;
+    }
+  }
+  saveGlobalFootballState({ failureCooldowns: filtered });
+}
+
+/**
+ * Mengambil seluruh failure cooldown yang masih aktif
+ * @returns {Record<string, object>}
+ */
+function getActiveFailureCooldowns() {
+  const global = getGlobalFootballState();
+  const now = Date.now();
+  const result = {};
+  for (const [k, v] of Object.entries(global.failureCooldowns || {})) {
+    if (v && typeof v.retryAfter === 'number' && v.retryAfter > now) {
+      result[k] = v;
+    }
+  }
+  return result;
+}
+
+/**
+ * Mengambil status sinkronisasi fixture spesifik untuk klub
+ * @param {'persib'|'mancity'} clubKey
+ * @returns {object}
+ */
+function getClubSyncState(clubKey) {
+  const global = getGlobalFootballState();
+  const cKey = String(clubKey || '').toLowerCase();
+  const defaultClubState = DEFAULT_GLOBAL_STATE.clubSyncState[cKey] || {
+    clubKey: cKey,
+    lastAttemptAt: null,
+    lastSuccessfulSyncAt: null,
+    syncStatus: 'NEVER_SYNCED',
+    syncStatusLabel: 'Belum Pernah Tersinkronisasi',
+    lastError: null,
+    failureCategory: null,
+    retryAfter: null,
+    dateRange: null,
+    fixturesCount: 0
+  };
+  return {
+    ...defaultClubState,
+    ...((global.clubSyncState && global.clubSyncState[cKey]) || {})
+  };
+}
+
+/**
+ * Memperbarui status sinkronisasi fixture spesifik untuk klub
+ * @param {'persib'|'mancity'} clubKey
+ * @param {object} updates
+ */
+function updateClubSyncState(clubKey, updates = {}) {
+  const global = getGlobalFootballState();
+  const cKey = String(clubKey || '').toLowerCase();
+  const current = getClubSyncState(cKey);
+  const updatedClub = {
+    ...current,
+    ...updates,
+    lastAttemptAt: updates.lastAttemptAt || new Date().toISOString()
+  };
+
+  const syncStateMap = {
+    ...(global.clubSyncState || DEFAULT_GLOBAL_STATE.clubSyncState),
+    [cKey]: updatedClub
+  };
+
+  saveGlobalFootballState({ clubSyncState: syncStateMap });
+  return updatedClub;
+}
+
+/**
+ * Membuat fingerprint konfigurasi non-reversibel tanpa menyimpan API key asli
+ * Meng-hash seluruh identitas credential lengkap (provider, apiKey, baseUrl, host)
+ * @param {string} provider
+ * @param {string} [apiKey='']
+ * @param {string} [baseUrl='']
+ * @param {string} [host='']
+ * @returns {string} SHA-256 hash string (64 karakter heksadesimal)
+ */
+function createConfigFingerprint(provider, apiKey = '', baseUrl = '', host = '') {
+  const raw = `${provider || 'unknown'}|${baseUrl || ''}|${apiKey || ''}|${host || ''}`;
+  return crypto.createHash('sha256').update(raw).digest('hex');
+}
+
+/**
+ * Memeriksa perubahan konfigurasi provider dan melakukan invalidasi cooldown jika diperlukan
+ * Mendukung migrasi transparan dari fingerprint legacy 16-karakter ke 64-karakter penuh
+ * @param {string} provider
+ * @param {string} [apiKey='']
+ * @param {string} [baseUrl='']
+ * @param {string} [host='']
+ * @returns {boolean} True jika konfigurasi berubah
+ */
+function checkAndHandleConfigChange(provider, apiKey = '', baseUrl = '', host = '') {
+  const global = getGlobalFootballState();
+  const currentFp = createConfigFingerprint(provider, apiKey, baseUrl, host);
+  const lastFp = global.lastConfigFingerprint;
+
+  // Migrasi mulus: jika fingerprint tersimpan adalah format legacy 16-karakter yang cocok dengan prefix
+  if (lastFp && lastFp.length === 16 && currentFp.startsWith(lastFp)) {
+    saveGlobalFootballState({ lastConfigFingerprint: currentFp });
+    return false;
+  }
+
+  if (lastFp && lastFp !== currentFp) {
+    logger.info(`[FootballConfig] Konfigurasi provider berubah (${lastFp} -> ${currentFp}). Membersihkan failure cooldown.`);
+    clearFailureCooldowns();
+    saveGlobalFootballState({ lastConfigFingerprint: currentFp });
+    return true;
+  }
+
+  if (!lastFp) {
+    saveGlobalFootballState({ lastConfigFingerprint: currentFp });
+  }
+
+  return false;
 }
 
 /**
@@ -326,21 +796,27 @@ function isApiBudgetAvailable(isPriority = false) {
  */
 function updateRateLimitInfo(info = {}) {
   const global = getGlobalFootballState();
-  const current = global.rateLimit;
+  const current = global.rateLimit || {};
   const merged = {
     ...current,
     ...info,
     lastReadAt: new Date().toISOString()
   };
 
-  if (merged.requestsRemaining <= 3) {
-    merged.mode = 'paused';
-  } else if (merged.requestsRemaining <= 9) {
-    merged.mode = 'critical';
-  } else if (merged.requestsRemaining <= 20) {
-    merged.mode = 'conserve';
+  if (typeof info.requestsRemaining === 'number' && !isNaN(info.requestsRemaining) && info.requestsRemaining >= 0) {
+    if (info.requestsRemaining <= 3) {
+      merged.mode = 'paused';
+    } else if (info.requestsRemaining <= 9) {
+      merged.mode = 'critical';
+    } else if (info.requestsRemaining <= 20) {
+      merged.mode = 'conserve';
+    } else {
+      merged.mode = 'normal';
+    }
   } else {
-    merged.mode = 'normal';
+    // Pertahankan mode dan requestsRemaining yang sudah ada, jangan reset ke 'normal'
+    merged.mode = current.mode || 'normal';
+    merged.requestsRemaining = (current.requestsRemaining !== undefined) ? current.requestsRemaining : null;
   }
 
   saveGlobalFootballState({ rateLimit: merged });
@@ -352,7 +828,31 @@ function updateRateLimitInfo(info = {}) {
  */
 function getRateLimitInfo() {
   const global = getGlobalFootballState();
+  const rl = global.rateLimit;
+  if (rl && rl.isRateLimited && rl.resetAt && Date.now() >= rl.resetAt) {
+    rl.isRateLimited = false;
+    saveGlobalFootballState({ rateLimit: rl });
+  }
   return global.rateLimit;
+}
+
+/**
+ * Memeriksa apakah provider sedang terkena rate limit global (HTTP 429)
+ * @returns {boolean} True jika rate limit aktif dan resetAt masih di masa depan
+ */
+function isGlobalRateLimited() {
+  const global = getGlobalFootballState();
+  const rl = global.rateLimit;
+  if (!rl || !rl.isRateLimited) {
+    return false;
+  }
+  const now = Date.now();
+  if (rl.resetAt && now >= rl.resetAt) {
+    rl.isRateLimited = false;
+    saveGlobalFootballState({ rateLimit: rl });
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -862,5 +1362,20 @@ module.exports = {
   isReportSent,
   recordReportSent,
   isCancellationSent,
-  recordCancellationSent
+  recordCancellationSent,
+  recordHealthCheckActivity,
+  getHealthCheckCount,
+  getNextBudgetAvailableAt,
+  getFailureCooldown,
+  getFailureRecord,
+  isFailureCooldownActive,
+  setFailureCooldown,
+  deleteFailureCooldown,
+  clearFailureCooldowns,
+  getActiveFailureCooldowns,
+  getClubSyncState,
+  updateClubSyncState,
+  createConfigFingerprint,
+  checkAndHandleConfigChange,
+  isGlobalRateLimited
 };

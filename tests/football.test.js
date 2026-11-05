@@ -2328,7 +2328,7 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
 
       const res = await footballService.fetchClubFixtures('persib', { from: '2026-11-05', to: '2026-12-05' });
       assert.equal(res.success, false, 'Respons tanpa array response HARUS ditandai gagal');
-      assert.equal(res.unavailableReason, 'FETCH_FAILED');
+      assert.ok(res.unavailableReason === 'INVALID_RESPONSE' || res.unavailableReason === 'FETCH_FAILED');
       assert.equal(res.httpStatus, 502);
 
       // Pastikan TIDAK disimpan ke cache
@@ -2366,6 +2366,957 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       const ttlMs = cached.expiresAt - now;
       assert.ok(ttlMs <= 16 * 60 * 1000, 'TTL hasil kosong sah harus ~15 menit');
       assert.ok(ttlMs >= 14 * 60 * 1000);
+    });
+  });
+
+  describe('13. Smart Failure Backoff & Budget Isolation', () => {
+    beforeEach(() => {
+      footballService.clearFootballCache();
+      footballConfig.clearFailureCooldowns();
+      footballConfig.saveGlobalFootballState({
+        requestLog: [],
+        healthCheckLog: [],
+        failureCooldowns: {},
+        rateLimit: {
+          provider: 'API-Football',
+          requestsLimit: null,
+          requestsRemaining: null,
+          lastReadAt: null,
+          retryAfter: 0,
+          resetAt: null,
+          isRateLimited: false,
+          mode: 'normal'
+        },
+        connectionHealth: {
+          status: 'unverified',
+          lastCheckedAt: null,
+          lastSuccessfulSyncAt: null,
+          lastError: null,
+          provider: null
+        }
+      });
+    });
+
+    test('13a. /status tidak memakai jatah regular budget', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_status_reg';
+
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({
+          response: {
+            subscription: { plan: 'Free', active: true },
+            requests: { current: 5, limit_day: 100 }
+          }
+        })
+      });
+
+      const initialCount = footballConfig.getRollingRequestCount();
+      await footballService.checkProviderHealth();
+      const postCount = footballConfig.getRollingRequestCount();
+      assert.equal(postCount, initialCount, 'Panggilan /status TIDAK boleh menambah requestLog internal');
+      assert.equal(footballConfig.getHealthCheckCount(), 1, 'Panggilan /status dicatat di healthCheckLog terpisah');
+    });
+
+    test('13b. /status tidak memakai jatah priority budget', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_status_prio';
+
+      // Simulasikan budget reguler penuh (60/60)
+      const now = Date.now();
+      const logs = Array(60).fill(now);
+      footballConfig.saveGlobalFootballState({ requestLog: logs });
+
+      assert.equal(footballConfig.getRollingRequestCount(), 60);
+
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({
+          response: {
+            subscription: { plan: 'Free', active: true },
+            requests: { current: 10, limit_day: 100 }
+          }
+        })
+      });
+
+      // Health-check harus tetap berjalan tanpa memakan jatah prioritas 20
+      const health = await footballService.checkProviderHealth({ forceRefresh: true });
+      assert.equal(health.connected, true);
+      assert.equal(footballConfig.getRollingRequestCount(), 60, 'Request count harus tetap 60, tidak boleh naik ke 61');
+    });
+
+    test('13c. Health-check tetap dibatasi oleh cache 15 menit', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_status_cache';
+
+      let fetchCount = 0;
+      global.fetch = async () => {
+        fetchCount++;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            response: {
+              subscription: { plan: 'Free', active: true },
+              requests: { current: 1, limit_day: 100 }
+            }
+          })
+        };
+      };
+
+      await footballService.checkProviderHealth();
+      await footballService.checkProviderHealth();
+      await footballService.checkProviderHealth();
+
+      assert.equal(fetchCount, 1, 'Health-check berulang harus dilayani dari cache 15 menit');
+    });
+
+    test('13d. Health-check simultan menggunakan single-flight', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_status_sf';
+
+      let fetchInvocations = 0;
+      global.fetch = async () => {
+        fetchInvocations++;
+        await new Promise(r => setTimeout(r, 40));
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            response: {
+              subscription: { plan: 'Free', active: true },
+              requests: { current: 2, limit_day: 100 }
+            }
+          })
+        };
+      };
+
+      const [h1, h2, h3] = await Promise.all([
+        footballService.checkProviderHealth({ forceRefresh: true }),
+        footballService.checkProviderHealth({ forceRefresh: true }),
+        footballService.checkProviderHealth({ forceRefresh: true })
+      ]);
+
+      assert.equal(fetchInvocations, 1, 'Health-check simultan harus menggunakan single-flight');
+      assert.equal(h1.connected, true);
+      assert.equal(h2.connected, true);
+      assert.equal(h3.connected, true);
+    });
+
+    test('13e. Fixture failure tidak mengirim ulang request sebelum cooldown berakhir', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_fail_cd';
+
+      let fetchCalls = 0;
+      global.fetch = async () => {
+        fetchCalls++;
+        const err = new Error('Connection refused');
+        err.code = 'ECONNREFUSED';
+        throw err;
+      };
+
+      // Panggilan 1: Gagal dan memicu cooldown
+      const res1 = await footballService.fetchClubFixtures('persib', { from: '2026-11-05', to: '2026-12-05' });
+      assert.equal(res1.success, false);
+      assert.equal(fetchCalls, 1);
+
+      // Panggilan 2: Harus langsung diblokir oleh cooldown tanpa HTTP fetch
+      const res2 = await footballService.fetchClubFixtures('persib', { from: '2026-11-05', to: '2026-12-05' });
+      assert.equal(res2.success, false);
+      assert.equal(res2.inCooldown, true);
+      assert.equal(fetchCalls, 1, 'Fetch kedua harus dilewati karena masih dalam cooldown');
+    });
+
+    test('13f. Network timeout memicu failure cooldown', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_fail_timeout';
+
+      global.fetch = async () => {
+        const timeoutErr = new Error('Request timeout setelah 10000ms');
+        timeoutErr.name = 'AbortError';
+        timeoutErr.code = 'ETIMEDOUT';
+        timeoutErr.status = 504;
+        throw timeoutErr;
+      };
+
+      const res = await footballService.fetchClubFixtures('persib', { from: '2026-11-05', to: '2026-12-05' });
+      assert.equal(res.success, false);
+      assert.equal(res.failureCategory, 'NETWORK_TIMEOUT');
+
+      const cd = footballConfig.getFailureCooldown('failure:fixtures:persib:2026-11-05:2026-12-05');
+      assert.ok(cd, 'Failure cooldown harus tercatat di persistent state');
+      assert.equal(cd.category, 'NETWORK_TIMEOUT');
+      assert.ok(cd.retryAfter > Date.now());
+    });
+
+    test('13g. HTTP 429 menghormati Retry-After', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_fail_429';
+
+      global.fetch = async () => ({
+        ok: false,
+        status: 429,
+        statusText: 'Too Many Requests',
+        headers: new Map([['retry-after', '120']])
+      });
+
+      const now = Date.now();
+      const res = await footballService.fetchClubFixtures('persib', { from: '2026-11-05', to: '2026-12-05' });
+      assert.equal(res.success, false);
+      assert.equal(res.unavailableReason, 'RATE_LIMITED');
+
+      const cd = footballConfig.getFailureCooldown('failure:fixtures:persib:2026-11-05:2026-12-05');
+      assert.ok(cd);
+      assert.equal(cd.category, 'RATE_LIMITED');
+      // Retry-after 120s -> ~120000ms
+      assert.ok(cd.retryAfter >= now + 119000);
+    });
+
+    test('13h. HTTP 401/403 tidak menyebabkan retry setiap menit', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'invalid_key';
+
+      global.fetch = async () => ({
+        ok: false,
+        status: 401,
+        statusText: 'Unauthorized',
+        headers: new Map()
+      });
+
+      const now = Date.now();
+      const res = await footballService.fetchClubFixtures('persib', { from: '2026-11-05', to: '2026-12-05' });
+      assert.equal(res.success, false);
+      assert.equal(res.unavailableReason, 'UNAUTHORIZED');
+
+      const cd = footballConfig.getFailureCooldown('failure:fixtures:persib:2026-11-05:2026-12-05');
+      assert.ok(cd);
+      assert.equal(cd.category, 'UNAUTHORIZED');
+      // Cooldown minimal 15 menit
+      assert.ok(cd.retryAfter >= now + 14 * 60 * 1000);
+    });
+
+    test('13i. PLAN_RESTRICTION tidak menyebabkan retry setiap menit', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_plan';
+
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({
+          errors: { plan: 'Free plans do not have access to this feature' },
+          results: 0,
+          response: []
+        })
+      });
+
+      const now = Date.now();
+      const res = await footballService.fetchClubFixtures('persib', { from: '2026-11-05', to: '2026-12-05' });
+      assert.equal(res.success, false);
+      assert.equal(res.unavailableReason, 'PLAN_RESTRICTION');
+
+      const cd = footballConfig.getFailureCooldown('failure:fixtures:persib:2026-11-05:2026-12-05');
+      assert.ok(cd);
+      assert.equal(cd.category, 'PLAN_RESTRICTION');
+      // Cooldown minimal 30 menit
+      assert.ok(cd.retryAfter >= now + 29 * 60 * 1000);
+    });
+
+    test('13j. Successful fixture response membersihkan cooldown terkait', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_success_clean';
+
+      const key = 'failure:fixtures:persib:2026-11-05:2026-12-05';
+      footballConfig.setFailureCooldown(key, {
+        category: 'NETWORK_TIMEOUT',
+        retryAfter: Date.now() + 60000,
+        failedAt: Date.now()
+      });
+
+      assert.ok(footballConfig.getFailureCooldown(key));
+
+      // Berhasil fetch dengan forceRefresh=true
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({
+          errors: {},
+          results: 1,
+          response: [{
+            fixture: { id: 8881, date: '2026-11-15T12:00:00.000Z', status: { short: 'NS' } },
+            league: { id: 800, name: 'BRI Liga 1' },
+            teams: { home: { name: 'Persib Bandung' }, away: { name: 'Persik' } },
+            goals: { home: null, away: null },
+            score: {}
+          }]
+        })
+      });
+
+      const res = await footballService.fetchClubFixtures('persib', {
+        from: '2026-11-05',
+        to: '2026-12-05',
+        forceRefresh: true
+      });
+      assert.equal(res.success, true);
+      assert.equal(footballConfig.getFailureCooldown(key), null, 'Cooldown harus dihapus setelah fetch berhasil');
+    });
+
+    test('13k. Cooldown Persib tidak memblokir Manchester City', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_club_iso';
+
+      // Pasang cooldown khusus Persib
+      footballConfig.setFailureCooldown('failure:fixtures:persib:2026-11-05:2026-12-05', {
+        category: 'NETWORK_TIMEOUT',
+        retryAfter: Date.now() + 60000,
+        failedAt: Date.now()
+      });
+
+      let mancityFetched = false;
+      global.fetch = async (url) => {
+        if (url.includes('team=50')) {
+          mancityFetched = true;
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map(),
+            json: async () => ({ errors: {}, results: 0, response: [] })
+          };
+        }
+        throw new Error('Should not be called');
+      };
+
+      const cityRes = await footballService.fetchClubFixtures('mancity', { from: '2026-11-05', to: '2026-12-05' });
+      assert.equal(cityRes.success, true);
+      assert.equal(mancityFetched, true, 'Manchester City harus tetap dapat memanggil API');
+    });
+
+    test('13l. Cooldown date range berbeda tidak saling tercampur', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_range_cd';
+
+      footballConfig.setFailureCooldown('failure:fixtures:persib:2026-11-01:2026-11-30', {
+        category: 'NETWORK_TIMEOUT',
+        retryAfter: Date.now() + 60000,
+        failedAt: Date.now()
+      });
+
+      let decFetched = false;
+      global.fetch = async (url) => {
+        if (url.includes('from=2026-12-01')) {
+          decFetched = true;
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map(),
+            json: async () => ({ errors: {}, results: 0, response: [] })
+          };
+        }
+        throw new Error('Unexpected URL');
+      };
+
+      const decRes = await footballService.fetchClubFixtures('persib', { from: '2026-12-01', to: '2026-12-31' });
+      assert.equal(decRes.success, true);
+      assert.equal(decFetched, true, 'Rentang Desember tidak boleh terblokir oleh cooldown November');
+    });
+
+    test('13m. BUDGET_EXHAUSTED tidak melakukan HTTP fetch', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_budget_exhaust';
+
+      // Isi requestLog dengan 60 request aktif
+      const now = Date.now();
+      footballConfig.saveGlobalFootballState({
+        requestLog: Array(60).fill(now)
+      });
+
+      let fetchInvoked = false;
+      global.fetch = async () => {
+        fetchInvoked = true;
+        return { ok: true, status: 200, headers: new Map(), json: async () => ({}) };
+      };
+
+      const res = await footballService.fetchClubFixtures('persib', { from: '2026-11-05', to: '2026-12-05' });
+      assert.equal(res.success, false);
+      assert.equal(res.unavailableReason, 'BUDGET_EXHAUSTED');
+      assert.equal(fetchInvoked, false, 'HTTP fetch TIDAK boleh dipanggil saat budget habis');
+    });
+
+    test('13n. BUDGET_EXHAUSTED tidak menambah requestLog', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_budget_no_add';
+
+      const now = Date.now();
+      footballConfig.saveGlobalFootballState({
+        requestLog: Array(60).fill(now)
+      });
+
+      assert.equal(footballConfig.getRollingRequestCount(), 60);
+
+      await footballService.fetchClubFixtures('persib', { from: '2026-11-05', to: '2026-12-05' });
+      await footballService.fetchClubFixtures('mancity', { from: '2026-11-05', to: '2026-12-05' });
+
+      assert.equal(footballConfig.getRollingRequestCount(), 60, 'requestLog harus tetap 60, tidak bertambah');
+    });
+
+    test('13o. Regular budget tetap 60 dan priority reserve tetap 20', () => {
+      assert.equal(footballConfig.MAX_ROLLING_REQUESTS, 80);
+      assert.equal(footballConfig.RESERVED_PRIORITY_REQUESTS, 20);
+
+      const now = Date.now();
+      // Tes saat count = 59: reguler diizinkan
+      footballConfig.saveGlobalFootballState({ requestLog: Array(59).fill(now) });
+      assert.equal(footballConfig.isApiBudgetAvailable(false).allowed, true);
+
+      // Tes saat count = 60: reguler ditolak, prioritas diizinkan
+      footballConfig.saveGlobalFootballState({ requestLog: Array(60).fill(now) });
+      assert.equal(footballConfig.isApiBudgetAvailable(false).allowed, false);
+      assert.equal(footballConfig.isApiBudgetAvailable(true).allowed, true);
+
+      // Tes saat count = 80: prioritas pun ditolak
+      footballConfig.saveGlobalFootballState({ requestLog: Array(80).fill(now) });
+      assert.equal(footballConfig.isApiBudgetAvailable(true).allowed, false);
+    });
+
+    test('13p. Admin status command tidak menghabiskan reserved match-report budget', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_status_no_deplete';
+
+      // Misal count saat ini 60/60
+      const now = Date.now();
+      footballConfig.saveGlobalFootballState({ requestLog: Array(60).fill(now) });
+
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({
+          response: {
+            subscription: { plan: 'Free', active: true },
+            requests: { current: 5, limit_day: 100 }
+          }
+        })
+      });
+
+      // Jalankan health check beberapa kali
+      await footballService.checkProviderHealth({ forceRefresh: true });
+      await footballService.checkProviderHealth({ forceRefresh: true });
+
+      // Sisa kuota prioritas tetap 20 (80 - 60 = 20)
+      const count = footballConfig.getRollingRequestCount();
+      assert.equal(count, 60, 'Health check tidak boleh menggerogoti priority reserve');
+      assert.equal(footballConfig.isApiBudgetAvailable(true).allowed, true);
+    });
+
+    test('13q. Rolling budget tidak di-reset otomatis berdasarkan provider quota', () => {
+      const now = Date.now();
+      footballConfig.saveGlobalFootballState({ requestLog: Array(45).fill(now) });
+
+      // Provider mengembalikan respons kuota baru
+      footballConfig.updateRateLimitInfo({
+        requestsRemaining: 98,
+        requestsLimit: 100
+      });
+
+      // requestLog lokal tidak boleh di-reset begitu saja
+      assert.equal(footballConfig.getRollingRequestCount(), 45);
+    });
+
+    test('13r. Restart recovery tidak menghapus Active Match Watchlist', () => {
+      const fixtureNov = {
+        id: 'fx-watchlist-restart-1',
+        clubKey: 'persib',
+        kickOffUtc: new Date(Date.now() + 3600000).toISOString(),
+        status: { short: 'NS', isFinished: false, isLive: false },
+        homeTeam: { name: 'Persib' },
+        awayTeam: { name: 'Persija' },
+        competition: { name: 'Liga 1' }
+      };
+
+      footballConfig.registerWatchlistFixture(fixtureNov);
+      const entryBefore = footballConfig.getWatchlistEntry('fx-watchlist-restart-1');
+      assert.ok(entryBefore);
+
+      // Simulasikan pembacaan ulang global state
+      const globalState = footballConfig.getGlobalFootballState();
+      assert.ok(globalState.watchlist['fx-watchlist-restart-1']);
+      assert.equal(globalState.watchlist['fx-watchlist-restart-1'].clubKey, 'persib');
+    });
+
+    test('13s. Match report masih dapat dikirim menggunakan priority budget', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_report_prio';
+
+      // Simulasikan budget reguler penuh (60/60)
+      const now = Date.now();
+      footballConfig.saveGlobalFootballState({ requestLog: Array(60).fill(now) });
+
+      global.fetch = async (url) => {
+        if (url.includes('/fixtures?id=')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map(),
+            json: async () => ({
+              response: [{
+                fixture: { id: 991, date: '2026-11-05T12:00:00.000Z', status: { short: 'FT' } },
+                league: { id: 800, name: 'BRI Liga 1' },
+                teams: { home: { id: 2378, name: 'Persib Bandung' }, away: { id: 2380, name: 'Arema FC' } },
+                goals: { home: 3, away: 1 },
+                score: { fulltime: { home: 3, away: 1 } }
+              }]
+            })
+          };
+        }
+        throw new Error('Unexpected URL');
+      };
+
+      // fetchFixtureById menggunakan jalur prioritas (isPriority=true)
+      const detail = await footballService.fetchFixtureById('991', 'persib');
+      assert.ok(detail, 'Detail fixture harus berhasil diambil menggunakan priority budget');
+      assert.equal(detail.status.code, 'FT');
+      assert.equal(footballConfig.getRollingRequestCount(), 61, 'Request prioritas berhasil dicatat');
+    });
+
+    test('13t. Scheduler tidak membuat banyak timer atau retry ganda', () => {
+      const mockClient = { guilds: { cache: new Map() } };
+      footballScheduler.startFootballScheduler(mockClient);
+      assert.equal(footballScheduler.isSchedulerActive(), true);
+
+      // Panggil start ulang kedua kali
+      footballScheduler.startFootballScheduler(mockClient);
+      assert.equal(footballScheduler.isSchedulerActive(), true);
+
+      footballScheduler.stopFootballScheduler();
+      assert.equal(footballScheduler.isSchedulerActive(), false);
+    });
+
+    test('13u. parseRetryAfter mendukung delta-seconds dan HTTP-date', () => {
+      assert.equal(footballService.parseRetryAfter('120'), 120);
+      assert.equal(footballService.parseRetryAfter(' 45 '), 45);
+      assert.equal(footballService.parseRetryAfter('0'), 1, '0 detik dinormalisasi ke minimum 1s');
+      assert.equal(footballService.parseRetryAfter('-10'), 1, 'Nilai negatif dinormalisasi ke minimum 1s');
+      assert.equal(footballService.parseRetryAfter('invalid-header'), null);
+      assert.equal(footballService.parseRetryAfter(''), null);
+      assert.equal(footballService.parseRetryAfter(null), null);
+
+      // HTTP-date di masa depan (60 detik ke depan)
+      const futureHttpDate = new Date(Date.now() + 60000).toUTCString();
+      const parsedSeconds = footballService.parseRetryAfter(futureHttpDate);
+      assert.ok(parsedSeconds >= 55 && parsedSeconds <= 65, `HTTP-date harus dikonversi ke detik (~60s), didapat: ${parsedSeconds}`);
+    });
+
+    test('13v. Subcommand /football-setup status 100% read-only tanpa HTTP fetch atau mutasi log', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_readonly_status';
+
+      footballConfig.saveGuildFootballConfig(TEST_GUILD_ID, {
+        enabled: true,
+        channelId: mockTargetChannel.id
+      });
+
+      // Simpan data fixture sebelumnya di state guild
+      footballConfig.saveGuildFootballState(TEST_GUILD_ID, {
+        fixturesCache: [{
+          id: 'prev-fx-1',
+          clubKey: 'persib',
+          kickOffUtc: new Date(Date.now() + 86400000).toISOString(),
+          status: { short: 'NS', isFinished: false, isLive: false },
+          homeTeam: { name: 'Persib Bandung' },
+          awayTeam: { name: 'Persebaya' },
+          competition: { name: 'BRI Liga 1' },
+          formattedDateId: 'Sabtu, 20 Nov 2026',
+          timeWib: '15.30 WIB'
+        }]
+      });
+
+      let fetchCalled = false;
+      global.fetch = async () => {
+        fetchCalled = true;
+        throw new Error('fetch() TIDAK BOLEH dipanggil selama /football-setup status');
+      };
+
+      const initialRolling = footballConfig.getRollingRequestCount();
+      const initialHealthCount = footballConfig.getHealthCheckCount();
+
+      let replyData = null;
+      const adminInteraction = {
+        guild: mockGuild,
+        user: { id: 'admin-1', tag: 'Admin#0001' },
+        member: { id: 'admin-1', permissions: { has: () => true } },
+        options: { getSubcommand: () => 'status' },
+        deferred: false,
+        replied: false,
+        deferReply: async () => {},
+        editReply: async (p) => { replyData = p; }
+      };
+
+      await footballSetupCmd.execute(adminInteraction);
+
+      assert.equal(fetchCalled, false, 'global.fetch tidak boleh dipanggil');
+      assert.equal(footballConfig.getRollingRequestCount(), initialRolling, 'requestLog tidak boleh bertambah');
+      assert.equal(footballConfig.getHealthCheckCount(), initialHealthCount, 'healthCheckLog tidak boleh bertambah');
+      assert.ok(replyData, 'Response status embed harus dihasilkan');
+      assert.ok(replyData.embeds[0].data.description.includes('Status Fitur'));
+      assert.ok(replyData.embeds[0].data.fields[0].value.includes('Persib Bandung'), 'Menampilkan data fixture dari cache');
+    });
+
+    test('13w. Fixture detail failure memicu cooldown dan exponential backoff per-fixture', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_fixture_detail_cd';
+
+      const fixId = 'detail-fx-99';
+      let fetchCount = 0;
+      global.fetch = async () => {
+        fetchCount++;
+        const timeoutErr = new Error('Gateway Timeout');
+        timeoutErr.status = 504;
+        timeoutErr.code = 'ETIMEDOUT';
+        throw timeoutErr;
+      };
+
+      // Panggilan 1: Gagal timeout
+      const res1 = await footballService.fetchFixtureById(fixId, 'persib');
+      assert.equal(res1.success, false);
+      assert.equal(fetchCount, 1);
+      assert.equal(res1.failureCategory, 'NETWORK_TIMEOUT');
+
+      const cd1 = footballConfig.getFailureCooldown(`failure:fixture_detail:${fixId}`);
+      assert.ok(cd1);
+      assert.equal(cd1.consecutiveFailures, 1);
+
+      // Panggilan 2: Sebelum cooldown habis, harus langsung ditolak tanpa HTTP fetch
+      const res2 = await footballService.fetchFixtureById(fixId, 'persib');
+      assert.equal(res2.success, false);
+      assert.equal(res2.inCooldown, true);
+      assert.equal(fetchCount, 1, 'HTTP fetch kedua harus dilewati karena masih dalam cooldown');
+
+      // Majukan waktu melewati retryAfter
+      const state = footballConfig.getGlobalFootballState();
+      state.failureCooldowns[`failure:fixture_detail:${fixId}`].retryAfter = Date.now() - 1000;
+      footballConfig.saveGlobalFootballState({ failureCooldowns: state.failureCooldowns });
+
+      // Panggilan 3: Cooldown habis, fetch kembali dijalankan dan gagal lagi -> consecutive failure naik ke 2!
+      const res3 = await footballService.fetchFixtureById(fixId, 'persib');
+      assert.equal(res3.success, false);
+      assert.equal(fetchCount, 2);
+
+      const cd3 = footballConfig.getFailureRecord(`failure:fixture_detail:${fixId}`);
+      assert.ok(cd3);
+      assert.equal(cd3.consecutiveFailures, 2, 'consecutiveFailures harus bertambah ke 2');
+    });
+
+    test('13x. Watchlist scheduler menjadwalkan nextPollAt saat fetch detail gagal mencegah spam 60s', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_watchlist_backoff';
+
+      const fixId = 'watchlist-spam-prevent-1';
+      const kickOff = new Date(Date.now() + 10 * 60 * 1000).toISOString(); // 10 menit lagi (PRE_MATCH)
+
+      footballConfig.registerWatchlistFixture({
+        id: fixId,
+        clubKey: 'persib',
+        kickOffUtc: kickOff,
+        status: { short: 'NS', isFinished: false, isLive: false },
+        homeTeam: { name: 'Persib' },
+        awayTeam: { name: 'Madura United' },
+        competition: { name: 'Liga 1' }
+      });
+
+      let detailFetchCalls = 0;
+      global.fetch = async (url) => {
+        if (url.includes(`/fixtures?id=${fixId}`)) {
+          detailFetchCalls++;
+          const timeoutErr = new Error('AbortError: Request timeout');
+          timeoutErr.name = 'AbortError';
+          throw timeoutErr;
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({ results: 0, response: [] })
+        };
+      };
+
+      const mockClient = {
+        guilds: {
+          cache: new Map([[TEST_GUILD_ID, mockGuild]])
+        }
+      };
+
+      // Jalankan siklus scheduler 1
+      await footballScheduler.runSchedulerCycle(mockClient);
+      assert.equal(detailFetchCalls, 1, 'Detail fetch harus dipanggil sekali');
+
+      const entryAfterCycle1 = footballConfig.getWatchlistEntry(fixId);
+      assert.ok(entryAfterCycle1.nextPollAt > Date.now() + 60000, 'nextPollAt harus dijadwalkan di masa depan (cooldown)');
+
+      // Jalankan siklus scheduler 2 segera (mensimulasikan heartbeat 60s berikutnya)
+      await footballScheduler.runSchedulerCycle(mockClient);
+      assert.equal(detailFetchCalls, 1, 'Detail fetch TIDAK BOLEH dipanggil ulang pada heartbeat 60s jika nextPollAt belum tiba');
+    });
+
+    test('13y. Scheduler tidak menghapus last-known-good fixtures jika fetch gagal', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_preserve_cache';
+
+      const existingFixture = {
+        id: 'persib-existing-fx',
+        clubKey: 'persib',
+        kickOffUtc: new Date(Date.now() + 86400000).toISOString(),
+        status: { short: 'NS', isFinished: false, isLive: false },
+        homeTeam: { name: 'Persib Bandung' },
+        awayTeam: { name: 'Arema FC' },
+        competition: { name: 'BRI Liga 1' }
+      };
+
+      footballConfig.saveGuildFootballState(TEST_GUILD_ID, {
+        fixturesCache: [existingFixture],
+        lastSyncAt: '2026-11-04T10:00:00.000Z'
+      });
+
+      // Simulasikan fetch gagal (misal ECONNREFUSED)
+      global.fetch = async () => {
+        const err = new Error('Connection refused');
+        err.code = 'ECONNREFUSED';
+        throw err;
+      };
+
+      const mockClient = {
+        guilds: {
+          cache: new Map([[TEST_GUILD_ID, mockGuild]])
+        }
+      };
+
+      await footballScheduler.checkFootballForGuild(mockClient, TEST_GUILD_ID);
+
+      const stateAfter = footballConfig.getGuildFootballState(TEST_GUILD_ID);
+      assert.ok(stateAfter.fixturesCache.length > 0, 'fixturesCache TIDAK boleh dihapus menjadi array kosong saat fetch gagal');
+      assert.equal(stateAfter.fixturesCache[0].id, 'persib-existing-fx');
+      assert.equal(stateAfter.lastSyncAt, '2026-11-04T10:00:00.000Z', 'lastSyncAt TIDAK boleh diperbarui jika fetch gagal');
+    });
+
+    test('13z. Perubahan konfigurasi provider membersihkan failure cooldown secara aman', () => {
+      // Tetapkan fingerprint konfigurasi awal
+      footballConfig.checkAndHandleConfigChange('direct', 'initial_key_123', 'https://v3.football.api-sports.io');
+
+      // Pasang failure cooldown awal
+      footballConfig.setFailureCooldown('failure:fixtures:persib:2026-11-05:2026-12-05', {
+        category: 'UNAUTHORIZED',
+        retryAfter: Date.now() + 600000,
+        failedAt: Date.now()
+      });
+      assert.ok(footballConfig.getFailureCooldown('failure:fixtures:persib:2026-11-05:2026-12-05'));
+
+      // Konfigurasi berubah dengan API key baru
+      const changed = footballConfig.checkAndHandleConfigChange('direct', 'new_super_key_999', 'https://v3.football.api-sports.io');
+      assert.equal(changed, true, 'checkAndHandleConfigChange harus mengembalikan true saat config berubah');
+
+      // Failure cooldown lama harus dibersihkan
+      const cooldownAfter = footballConfig.getFailureCooldown('failure:fixtures:persib:2026-11-05:2026-12-05');
+      assert.equal(cooldownAfter, null, 'Cooldown lama harus dibersihkan saat provider config berubah');
+
+      // State fingerprint tersimpan tanpa menyimpan raw key
+      const globalState = footballConfig.getGlobalFootballState();
+      assert.ok(globalState.lastConfigFingerprint);
+      assert.ok(!JSON.stringify(globalState).includes('new_super_key_999'), 'API key mentah TIDAK boleh tersimpan di state');
+    });
+  });
+
+  describe('14. Runtime Integrity, Exports Contract, Fingerprint Precision & Read-Only Immutability', () => {
+    test('14a. Module Exports Contract: seluruh fungsi wajib diekspor dengan benar via require()', () => {
+      const cfg = require('../src/services/footballConfig');
+      assert.equal(typeof cfg.getFailureRecord, 'function', 'getFailureRecord harus berupa function');
+      assert.equal(typeof cfg.updateClubSyncState, 'function', 'updateClubSyncState harus berupa function');
+      assert.equal(typeof cfg.checkAndHandleConfigChange, 'function', 'checkAndHandleConfigChange harus berupa function');
+      assert.equal(typeof cfg.isGlobalRateLimited, 'function', 'isGlobalRateLimited harus berupa function');
+      assert.equal(typeof cfg.createConfigFingerprint, 'function', 'createConfigFingerprint harus berupa function');
+      assert.equal(typeof cfg.isFailureCooldownActive, 'function', 'isFailureCooldownActive harus berupa function');
+      assert.equal(typeof cfg.getClubSyncState, 'function', 'getClubSyncState harus berupa function');
+    });
+
+    test('14b. isGlobalRateLimited contract: membaca state lokal, auto-reset saat kedaluwarsa, tanpa HTTP fetch', () => {
+      // 1. Kondisi tidak rate limited
+      footballConfig.saveGlobalFootballState({
+        rateLimit: { isRateLimited: false, resetAt: null }
+      });
+      assert.equal(footballConfig.isGlobalRateLimited(), false);
+
+      // 2. Kondisi aktif di masa depan
+      footballConfig.saveGlobalFootballState({
+        rateLimit: { isRateLimited: true, resetAt: Date.now() + 60000 }
+      });
+      assert.equal(footballConfig.isGlobalRateLimited(), true);
+
+      // 3. Kondisi aktif tetapi sudah kedaluwarsa (resetAt di masa lalu) -> auto-reset
+      footballConfig.saveGlobalFootballState({
+        rateLimit: { isRateLimited: true, resetAt: Date.now() - 1000 }
+      });
+      assert.equal(footballConfig.isGlobalRateLimited(), false);
+      const rlState = footballConfig.getRateLimitInfo();
+      assert.equal(rlState.isRateLimited, false, 'isRateLimited harus di-reset menjadi false setelah kedaluwarsa');
+    });
+
+    test('14c. Decoupling getProviderConfig: murni read-only, 0 mutasi persistent state', () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'pure_read_only_key_abc';
+
+      const stateBefore = JSON.stringify(footballConfig.getGlobalFootballState());
+      const cfg = footballService.getProviderConfig();
+      assert.equal(cfg.configured, true);
+      assert.equal(cfg.provider, 'direct');
+
+      const stateAfter = JSON.stringify(footballConfig.getGlobalFootballState());
+      assert.equal(stateBefore, stateAfter, 'getProviderConfig TIDAK BOLEH memutasi global state');
+    });
+
+    test('14d. Full-Credential Fingerprint: 64-karakter SHA-256, key berbeda akhiran identik berbeda, migrasi legacy aman', () => {
+      const fp1 = footballConfig.createConfigFingerprint('direct', 'prod_team_alpha_9999', 'https://v3.football.api-sports.io', 'v3.football.api-sports.io');
+      const fp2 = footballConfig.createConfigFingerprint('direct', 'prod_team_beta_9999', 'https://v3.football.api-sports.io', 'v3.football.api-sports.io');
+      assert.equal(fp1.length, 64, 'Fingerprint harus berupa digest SHA-256 64-karakter');
+      assert.notEqual(fp1, fp2, 'Fingerprint harus berbeda meskipun 4 karakter terakhirnya sama (9999)');
+
+      // Periksa bahwa raw key tidak tersimpan
+      footballConfig.checkAndHandleConfigChange('direct', 'super_secret_raw_key_123', 'https://v3.football.api-sports.io');
+      const state = footballConfig.getGlobalFootballState();
+      assert.ok(!JSON.stringify(state).includes('super_secret_raw_key_123'));
+
+      // Uji migrasi transparan legacy 16-char -> 64-char tanpa false invalidation
+      const full64 = footballConfig.createConfigFingerprint('direct', 'migrated_key', 'https://v3.football.api-sports.io');
+      const legacy16 = full64.slice(0, 16);
+      footballConfig.saveGlobalFootballState({ lastConfigFingerprint: legacy16 });
+      const changed = footballConfig.checkAndHandleConfigChange('direct', 'migrated_key', 'https://v3.football.api-sports.io');
+      assert.equal(changed, false, 'Migrasi format 16-char ke 64-char pada config yang sama TIDAK BOLEH memicu invalidasi');
+      const stateMigrated = footballConfig.getGlobalFootballState();
+      assert.equal(stateMigrated.lastConfigFingerprint, full64, 'Fingerprint harus di-upgrade ke 64-karakter penuh');
+    });
+
+    test('14e. Rate Limit Mode Preservation: info tanpa requestsRemaining mempertahankan mode sebelumnya', () => {
+      // Set awal: mode critical
+      footballConfig.updateRateLimitInfo({
+        requestsRemaining: 5
+      });
+      let rl = footballConfig.getRateLimitInfo();
+      assert.equal(rl.mode, 'critical');
+      assert.equal(rl.requestsRemaining, 5);
+
+      // Update parsial tanpa requestsRemaining (misal hanya retryAfter)
+      footballConfig.updateRateLimitInfo({
+        retryAfter: 60,
+        isRateLimited: true
+      });
+      rl = footballConfig.getRateLimitInfo();
+      assert.equal(rl.mode, 'critical', 'Mode critical harus tetap dipertahankan');
+      assert.equal(rl.requestsRemaining, 5, 'requestsRemaining 5 harus tetap dipertahankan');
+    });
+
+    test('14f. Priority Budget Exhaustion: fetchFixtureById mengembalikan timestamp numerik valid', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_priority_budget';
+
+      // Penuhi jatah priority budget (20 request)
+      const now = Date.now();
+      const exhaustedRequests = [];
+      for (let i = 0; i < 20; i++) {
+        exhaustedRequests.push({ timestamp: now - (i * 1000), type: 'PRIORITY' });
+      }
+      footballConfig.saveGlobalFootballState({
+        requestLog: exhaustedRequests
+      });
+
+      const res = await footballService.fetchFixtureById('fx-priority-test', 'persib');
+      assert.equal(res.success, false);
+      assert.equal(res.unavailableReason, 'BUDGET_EXHAUSTED');
+      assert.equal(typeof res.retryAfter, 'number', 'retryAfter harus berupa epoch ms numerik');
+      assert.ok(res.retryAfter > 0, 'retryAfter harus lebih besar dari 0');
+      assert.equal(res.retryAfter, res.nextBudgetAvailableAt);
+    });
+
+    test('14g. Valid Empty Fixture Detail: response kosong menghapus failure cooldown dan me-return isEmpty: true', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_empty_detail';
+
+      const fixId = 'fx-valid-empty-777';
+      const failureKey = `failure:fixture_detail:${fixId}`;
+
+      // Pasang failure cooldown awal
+      footballConfig.setFailureCooldown(failureKey, {
+        category: 'FETCH_FAILED',
+        retryAfter: Date.now() + 300000
+      });
+      assert.ok(footballConfig.getFailureCooldown(failureKey), 'Cooldown awal harus aktif');
+
+      global.fetch = async (url) => {
+        if (url.includes(`/fixtures?id=${fixId}`)) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map(),
+            json: async () => ({
+              get: 'fixtures',
+              parameters: { id: fixId },
+              errors: [],
+              results: 0,
+              response: []
+            })
+          };
+        }
+        throw new Error('Unexpected URL');
+      };
+
+      const result = await footballService.fetchFixtureById(fixId, 'persib', { forceRefresh: true });
+      assert.ok(result);
+      assert.equal(result.success, true);
+      assert.equal(result.isEmpty, true);
+      assert.equal(result.data, null);
+
+      // Cooldown lama harus terhapus karena respons provider valid
+      const cdAfter = footballConfig.getFailureCooldown(failureKey);
+      assert.equal(cdAfter, null, 'Failure cooldown harus dihapus setelah provider merespons valid empty');
+    });
+
+    test('14h. Strict Read-Only /football-setup status: 0 mutasi state global/guild, 0 mutasi log, 0 fetch HTTP', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'status_verify_key_999';
+
+      let httpCalls = 0;
+      global.fetch = async () => {
+        httpCalls++;
+        throw new Error('No HTTP allowed during status check');
+      };
+
+      const globalBefore = JSON.stringify(footballConfig.getGlobalFootballState());
+      const guildBefore = JSON.stringify(footballConfig.getGuildFootballState(TEST_GUILD_ID));
+
+      const mockInteraction = {
+        options: {
+          getSubcommand: () => 'status'
+        },
+        guild: mockGuild,
+        deferReply: async () => {},
+        editReply: async (data) => {
+          assert.ok(data.embeds && data.embeds.length > 0, 'Embed status harus dikirim');
+          return data;
+        }
+      };
+
+      await footballSetupCmd.execute(mockInteraction);
+
+      assert.equal(httpCalls, 0, 'Subcommand status TIDAK BOLEH memicu HTTP fetch');
+
+      const globalAfter = JSON.stringify(footballConfig.getGlobalFootballState());
+      const guildAfter = JSON.stringify(footballConfig.getGuildFootballState(TEST_GUILD_ID));
+
+      assert.equal(globalBefore, globalAfter, 'Global state TIDAK BOLEH termutasi oleh subcommand status');
+      assert.equal(guildBefore, guildAfter, 'Guild state TIDAK BOLEH termutasi oleh subcommand status');
     });
   });
 });

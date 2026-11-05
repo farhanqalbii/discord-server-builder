@@ -23,7 +23,23 @@ const {
   getPersistentSharedCache,
   savePersistentSharedCache,
   registerWatchlistFixture,
-  getWibDateString
+  getWibDateString,
+  getRollingRequestCount,
+  recordHealthCheckActivity,
+  getHealthCheckCount,
+  getNextBudgetAvailableAt,
+  getFailureCooldown,
+  getFailureRecord,
+  isFailureCooldownActive,
+  setFailureCooldown,
+  deleteFailureCooldown,
+  clearFailureCooldowns,
+  getActiveFailureCooldowns,
+  getGlobalFootballState,
+  getClubSyncState,
+  updateClubSyncState,
+  checkAndHandleConfigChange,
+  isGlobalRateLimited
 } = require('./footballConfig');
 
 const REQUEST_TIMEOUT_MS = 10000;
@@ -35,6 +51,92 @@ const FIXTURES_EMPTY_TTL_MS = 15 * 60 * 1000;    // 15 menit (jika provider meng
 const MATCH_DETAILS_TTL_MS = 60 * 60 * 1000;     // 1 jam (detail laga tuntas)
 const STANDINGS_TTL_MS = 180 * 60 * 1000;        // 3 jam (klasemen liga)
 const HEALTH_CHECK_TTL_MS = 15 * 60 * 1000;      // 15 menit (cache pemeriksaan /status akun)
+
+// Kebijakan Failure Backoff / Negative Cache terpisah
+const FAILURE_POLICIES = {
+  NETWORK_TIMEOUT: {
+    initialMs: 5 * 60 * 1000, // 5 menit
+    maxMs: 30 * 60 * 1000,    // 30 menit
+    jitterMs: 15 * 1000       // Maksimal 15 detik jitter
+  },
+  HTTP_5XX: {
+    initialMs: 5 * 60 * 1000,
+    maxMs: 30 * 60 * 1000,
+    jitterMs: 15 * 1000
+  },
+  RATE_LIMITED: {
+    initialMs: 5 * 60 * 1000,
+    maxMs: 30 * 60 * 1000,
+    jitterMs: 0
+  },
+  UNAUTHORIZED: {
+    initialMs: 15 * 60 * 1000, // 15 menit
+    maxMs: 60 * 60 * 1000,
+    jitterMs: 0
+  },
+  PLAN_RESTRICTION: {
+    initialMs: 30 * 60 * 1000, // 30 menit
+    maxMs: 60 * 60 * 1000,
+    jitterMs: 0
+  },
+  INVALID_RESPONSE: {
+    initialMs: 10 * 60 * 1000, // 10 menit
+    maxMs: 30 * 60 * 1000,
+    jitterMs: 10 * 1000
+  },
+  FETCH_FAILED: {
+    initialMs: 5 * 60 * 1000,
+    maxMs: 30 * 60 * 1000,
+    jitterMs: 15 * 1000
+  }
+};
+
+/**
+ * Mengkategorikan error fetch fixture untuk penentuan cooldown
+ * @param {Error|object} err
+ * @returns {string}
+ */
+function categorizeFixtureError(err) {
+  if (!err) return 'FETCH_FAILED';
+  if (err.code === 'BUDGET_EXHAUSTED') return 'BUDGET_EXHAUSTED';
+  if (err.code === 'ETIMEDOUT' || err.name === 'AbortError' || err.message?.includes('timeout') || err.message?.includes('ENOTFOUND') || err.message?.includes('ECONNREFUSED')) {
+    return 'NETWORK_TIMEOUT';
+  }
+  if (err.code === 'RATE_LIMITED' || err.status === 429) {
+    return 'RATE_LIMITED';
+  }
+  if (err.code === 'UNAUTHORIZED' || err.status === 401 || err.status === 403) {
+    return 'UNAUTHORIZED';
+  }
+  if (err.code === 'PLAN_RESTRICTION') {
+    return 'PLAN_RESTRICTION';
+  }
+  if (err.code === 'INVALID_RESPONSE' || err.code === 'INVALID_JSON') {
+    return 'INVALID_RESPONSE';
+  }
+  if (typeof err.status === 'number' && err.status >= 500 && err.status < 600) {
+    return 'HTTP_5XX';
+  }
+  return 'FETCH_FAILED';
+}
+
+/**
+ * Menghitung durasi failure cooldown dengan exponential backoff dan jitter
+ * @param {string} category
+ * @param {number} consecutiveFailures
+ * @param {object} [options]
+ * @returns {number} Durasi ms
+ */
+function calculateFailureCooldown(category, consecutiveFailures = 1, options = {}) {
+  const policy = FAILURE_POLICIES[category] || FAILURE_POLICIES.FETCH_FAILED;
+  if (category === 'RATE_LIMITED' && typeof options.retryAfterSec === 'number' && options.retryAfterSec > 0) {
+    return options.retryAfterSec * 1000;
+  }
+  const factor = Math.pow(2, Math.max(0, consecutiveFailures - 1));
+  const base = Math.min(policy.initialMs * factor, policy.maxMs);
+  const jitter = policy.jitterMs > 0 ? Math.floor(Math.random() * policy.jitterMs) : 0;
+  return base + jitter;
+}
 
 // Rentang pencarian jadwal pertandingan (default 30 hari ke depan, bebas parameter 'next')
 const DEFAULT_SEARCH_DAYS = 30;
@@ -238,68 +340,66 @@ function getProviderConfig() {
   const rapidKey = (process.env.RAPIDAPI_KEY || '').trim();
   const rapidHost = (process.env.RAPIDAPI_HOST || 'api-football-v1.p.rapidapi.com').trim();
 
+  let resolved = null;
+
   // A. Pilihan Eksplisit Direct API-Sports
   if (rawProvider === 'direct') {
     if (!directKey) {
-      return {
+      resolved = {
         configured: false,
         provider: 'direct',
         displayName: 'Direct API-Sports',
         error: 'CREDENTIAL_MISSING',
         message: 'FOOTBALL_API_KEY belum dikonfigurasi untuk Direct API-Sports'
       };
+    } else {
+      resolved = {
+        configured: true,
+        provider: 'direct',
+        displayName: 'API-Football (Direct API-Sports)',
+        baseUrl: 'https://v3.football.api-sports.io',
+        headers: { 'x-apisports-key': directKey },
+        host: 'v3.football.api-sports.io',
+        keyMasked: directKey.length > 8 ? `${directKey.slice(0, 4)}...${directKey.slice(-4)}` : '****'
+      };
     }
-    return {
-      configured: true,
-      provider: 'direct',
-      displayName: 'API-Football (Direct API-Sports)',
-      baseUrl: 'https://v3.football.api-sports.io',
-      headers: { 'x-apisports-key': directKey },
-      host: 'v3.football.api-sports.io',
-      keyMasked: directKey.length > 8 ? `${directKey.slice(0, 4)}...${directKey.slice(-4)}` : '****'
-    };
-  }
-
-  // B. Pilihan Eksplisit RapidAPI
-  if (rawProvider === 'rapidapi') {
+  } else if (rawProvider === 'rapidapi') {
+    // B. Pilihan Eksplisit RapidAPI
     const keyToUse = rapidKey || directKey;
     if (!keyToUse) {
-      return {
+      resolved = {
         configured: false,
         provider: 'rapidapi',
         displayName: 'RapidAPI',
         error: 'CREDENTIAL_MISSING',
         message: 'RAPIDAPI_KEY belum dikonfigurasi untuk RapidAPI'
       };
+    } else {
+      resolved = {
+        configured: true,
+        provider: 'rapidapi',
+        displayName: 'API-Football (RapidAPI)',
+        baseUrl: 'https://api-football-v1.p.rapidapi.com/v3',
+        headers: {
+          'x-rapidapi-key': keyToUse,
+          'x-rapidapi-host': rapidHost
+        },
+        host: rapidHost,
+        keyMasked: keyToUse.length > 8 ? `${keyToUse.slice(0, 4)}...${keyToUse.slice(-4)}` : '****'
+      };
     }
-    return {
-      configured: true,
-      provider: 'rapidapi',
-      displayName: 'API-Football (RapidAPI)',
-      baseUrl: 'https://api-football-v1.p.rapidapi.com/v3',
-      headers: {
-        'x-rapidapi-key': keyToUse,
-        'x-rapidapi-host': rapidHost
-      },
-      host: rapidHost,
-      keyMasked: keyToUse.length > 8 ? `${keyToUse.slice(0, 4)}...${keyToUse.slice(-4)}` : '****'
-    };
-  }
-
-  // Provider eksplisit tetapi tidak valid
-  if (rawProvider && rawProvider !== 'direct' && rawProvider !== 'rapidapi') {
-    return {
+  } else if (rawProvider && rawProvider !== 'direct' && rawProvider !== 'rapidapi') {
+    // Provider eksplisit tetapi tidak valid
+    resolved = {
       configured: false,
       provider: rawProvider,
       displayName: `Provider Tidak Dikenal (${rawProvider})`,
       error: 'INVALID_PROVIDER',
       message: `FOOTBALL_API_PROVIDER "${rawProvider}" tidak valid (gunakan "direct" atau "rapidapi")`
     };
-  }
-
-  // C. Kompatibilitas Legacy (FOOTBALL_API_PROVIDER tidak diisi)
-  if (directKey && !rapidKey) {
-    return {
+  } else if (directKey && !rapidKey) {
+    // C. Kompatibilitas Legacy (FOOTBALL_API_PROVIDER tidak diisi)
+    resolved = {
       configured: true,
       provider: 'direct',
       displayName: 'API-Football (Direct API-Sports)',
@@ -308,10 +408,8 @@ function getProviderConfig() {
       host: 'v3.football.api-sports.io',
       keyMasked: directKey.length > 8 ? `${directKey.slice(0, 4)}...${directKey.slice(-4)}` : '****'
     };
-  }
-
-  if (rapidKey && !directKey) {
-    return {
+  } else if (rapidKey && !directKey) {
+    resolved = {
       configured: true,
       provider: 'rapidapi',
       displayName: 'API-Football (RapidAPI)',
@@ -323,25 +421,41 @@ function getProviderConfig() {
       host: rapidHost,
       keyMasked: rapidKey.length > 8 ? `${rapidKey.slice(0, 4)}...${rapidKey.slice(-4)}` : '****'
     };
-  }
-
-  if (directKey && rapidKey) {
-    return {
+  } else if (directKey && rapidKey) {
+    resolved = {
       configured: false,
       provider: 'ambiguous',
       displayName: 'Konfigurasi Ambigu',
       error: 'AMBIGUOUS_CONFIG',
       message: 'Konfigurasi ambigu: FOOTBALL_API_KEY dan RAPIDAPI_KEY keduanya terisi tanpa FOOTBALL_API_PROVIDER'
     };
+  } else {
+    resolved = {
+      configured: false,
+      provider: 'none',
+      displayName: 'Belum Dikonfigurasi',
+      error: 'NO_API_KEY',
+      message: 'API Key tidak dikonfigurasi'
+    };
   }
 
-  return {
-    configured: false,
-    provider: 'none',
-    displayName: 'Belum Dikonfigurasi',
-    error: 'NO_API_KEY',
-    message: 'API Key tidak dikonfigurasi'
-  };
+  return resolved;
+}
+
+/**
+ * Melakukan sinkronisasi dan deteksi perubahan konfigurasi provider hanya saat request outbound nyata
+ * @param {object} providerCfg
+ */
+function syncProviderConfigInvalidation(providerCfg) {
+  if (providerCfg && providerCfg.configured) {
+    const directKey = (process.env.FOOTBALL_API_KEY || '').trim();
+    const rapidKey = (process.env.RAPIDAPI_KEY || '').trim();
+    const key = providerCfg.provider === 'direct' ? directKey : (rapidKey || directKey);
+    const changed = checkAndHandleConfigChange(providerCfg.provider, key, providerCfg.baseUrl, providerCfg.host);
+    if (changed) {
+      memoryCache.clear();
+    }
+  }
 }
 
 /**
@@ -376,6 +490,44 @@ function getFootballApiStatus() {
   const theSportsDbKey = (process.env.THESPORTSDB_API_KEY || '').trim();
   const rateLimit = getRateLimitInfo();
   const connHealth = getConnectionHealth();
+  const regularCount = getRollingRequestCount('REGULAR');
+  const priorityCount = getRollingRequestCount('PRIORITY');
+  const totalCount = getRollingRequestCount('TOTAL');
+  const healthCheckCount = getHealthCheckCount();
+  const nextRegAvail = getNextBudgetAvailableAt(false);
+  const activeCooldowns = getActiveFailureCooldowns();
+  const persibSync = getClubSyncState('persib');
+  const citySync = getClubSyncState('mancity');
+
+  let syncStatus = 'NEVER_SYNCED';
+  let syncStatusLabel = 'Belum Pernah Tersinkronisasi (Never Synced)';
+
+  const clubs = [persibSync, citySync];
+  const hasFailure = clubs.some(c => c.syncStatus === 'FAILED');
+  const hasCooldown = Object.keys(activeCooldowns).length > 0 || clubs.some(c => c.syncStatus === 'IN_COOLDOWN');
+  const hasBudgetExhausted = clubs.some(c => c.syncStatus === 'BUDGET_EXHAUSTED');
+  const allSuccess = clubs.every(c => c.syncStatus === 'SUCCESS' || c.syncStatus === 'EMPTY_SUCCESS');
+  const anySuccess = clubs.some(c => c.syncStatus === 'SUCCESS' || c.syncStatus === 'EMPTY_SUCCESS');
+
+  if (hasFailure) {
+    syncStatus = 'FAILED';
+    syncStatusLabel = `Gagal Sinkronisasi (${persibSync.lastError || citySync.lastError || connHealth.lastError || 'Terjadi Kesalahan'})`;
+  } else if (hasCooldown) {
+    syncStatus = 'IN_COOLDOWN';
+    syncStatusLabel = 'Dalam Failure Cooldown (Currently In Cooldown)';
+  } else if (hasBudgetExhausted) {
+    syncStatus = 'BUDGET_EXHAUSTED';
+    syncStatusLabel = 'Budget Reguler Tercapai (60/60)';
+  } else if (allSuccess) {
+    syncStatus = 'SUCCESS';
+    syncStatusLabel = 'Berhasil Tersinkronisasi (Successfully Synced)';
+  } else if (anySuccess) {
+    syncStatus = 'PARTIAL';
+    syncStatusLabel = 'Sinkronisasi Sebagian (Partial Sync)';
+  } else if (connHealth.lastSuccessfulSyncAt) {
+    syncStatus = 'SUCCESS';
+    syncStatusLabel = 'Berhasil Tersinkronisasi (Successfully Synced)';
+  }
 
   if (providerCfg.configured) {
     let connStatusDisplay = 'Belum Diverifikasi';
@@ -393,6 +545,8 @@ function getFootballApiStatus() {
       ? `${rateLimit.requestsRemaining}/${rateLimit.requestsLimit || '100'} req (Mode: ${rateLimit.mode || 'normal'})`
       : 'Belum Tersinkronisasi';
 
+    const latestSuccessfulSyncAt = persibSync.lastSuccessfulSyncAt || citySync.lastSuccessfulSyncAt || connHealth.lastSuccessfulSyncAt;
+
     return {
       configured: true,
       provider: providerCfg.displayName,
@@ -406,7 +560,22 @@ function getFootballApiStatus() {
       quotaMode: rateLimit.mode,
       isRateLimited: rateLimit.isRateLimited,
       lastReadAt: rateLimit.lastReadAt,
-      lastSuccessfulSyncAt: connHealth.lastSuccessfulSyncAt
+      lastSuccessfulSyncAt: latestSuccessfulSyncAt,
+      syncStatus,
+      syncStatusLabel,
+      regularBudgetCount: regularCount,
+      regularBudgetLimit: 60,
+      priorityBudgetCount: priorityCount,
+      priorityBudgetLimit: 20,
+      totalInternalBudgetCount: totalCount,
+      totalInternalBudgetLimit: 80,
+      healthCheckCount,
+      nextRegularBudgetAvailableAt: nextRegAvail,
+      activeCooldowns,
+      clubSync: {
+        persib: persibSync,
+        mancity: citySync
+      }
     };
   }
 
@@ -483,6 +652,33 @@ function getFootballApiStatus() {
 }
 
 /**
+ * Membaca header Retry-After (mendukung format delta-seconds dan HTTP-date)
+ * @param {string|null} headerValue
+ * @returns {number|null} Nilai detik (seconds) non-negatif atau null jika tidak valid
+ */
+function parseRetryAfter(headerValue) {
+  if (!headerValue || typeof headerValue !== 'string') return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+
+  // 1. Cek delta-seconds (misal "120")
+  const seconds = Number(trimmed);
+  if (!isNaN(seconds)) {
+    if (seconds <= 0) return 1; // Fallback minimal 1 detik cegah loop retry 0
+    return Math.floor(seconds);
+  }
+
+  // 2. Cek HTTP-date (misal "Wed, 21 Oct 2026 07:28:00 GMT")
+  const parsedDate = Date.parse(trimmed);
+  if (!isNaN(parsedDate)) {
+    const diffSec = Math.ceil((parsedDate - Date.now()) / 1000);
+    return Math.max(1, diffSec);
+  }
+
+  return null;
+}
+
+/**
  * Ekstraksi header rate limit dari response HTTP secara case-insensitive
  * @param {Headers} headers
  * @returns {object}
@@ -506,8 +702,8 @@ function extractRateLimitHeaders(headers) {
     if (!isNaN(parsed)) result.requestsRemaining = parsed;
   }
   if (retryAfterRaw !== null && retryAfterRaw !== undefined) {
-    const parsed = parseInt(retryAfterRaw, 10);
-    if (!isNaN(parsed)) result.retryAfter = parsed;
+    const parsed = parseRetryAfter(String(retryAfterRaw));
+    if (parsed !== null) result.retryAfter = parsed;
   }
 
   return result;
@@ -519,22 +715,42 @@ function extractRateLimitHeaders(headers) {
  * @param {object} headers
  * @param {number} [timeoutMs]
  * @param {boolean} [isPriority=false]
+ * @param {'REGULAR'|'PRIORITY'|'HEALTH_CHECK'} [requestType='REGULAR']
  * @returns {Promise<any>}
  */
-async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = REQUEST_TIMEOUT_MS, isPriority = false) {
-  // 1. Periksa ketersediaan budget kuota 24 jam aplikasi
-  const budget = isApiBudgetAvailable(isPriority);
-  if (!budget.allowed) {
-    const budgetErr = new Error(`API Request dibatalkan: ${budget.reason}`);
-    budgetErr.code = 'BUDGET_EXHAUSTED';
-    budgetErr.status = 429;
-    budgetErr.mode = budget.mode;
-    logRateLimited('budget_exhausted', 'warn', `[FootballAPI] ${budgetErr.message}`);
-    throw budgetErr;
-  }
+async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = REQUEST_TIMEOUT_MS, isPriority = false, requestType = 'REGULAR') {
+  const isHealthCheck = requestType === 'HEALTH_CHECK';
 
-  // 2. Catat request outbound secara atomik sebelum pengiriman
-  recordOutboundApiRequest();
+  if (!isHealthCheck) {
+    const resolvedType = (requestType === 'PRIORITY' || isPriority === true) ? 'PRIORITY' : 'REGULAR';
+    // 1. Periksa ketersediaan budget kuota 24 jam aplikasi
+    const budget = isApiBudgetAvailable(resolvedType);
+    if (!budget.allowed) {
+      const budgetErr = new Error(`API Request dibatalkan: ${budget.reason}`);
+      budgetErr.code = 'BUDGET_EXHAUSTED';
+      budgetErr.status = 429;
+      budgetErr.mode = budget.mode;
+      logRateLimited('budget_exhausted', 'warn', `[FootballAPI] ${budgetErr.message}`);
+      throw budgetErr;
+    }
+
+    // 2. Catat request outbound secara atomik sebelum pengiriman (hanya regular & priority)
+    recordOutboundApiRequest(resolvedType, { url });
+  } else {
+    // Jalur khusus Health Check: Terisolasi dari internal budget reguler & prioritas
+    const globalState = getGlobalFootballState();
+    const rl = globalState.rateLimit;
+    if (rl.isRateLimited && rl.resetAt && Date.now() < rl.resetAt) {
+      const waitSec = Math.ceil((rl.resetAt - Date.now()) / 1000);
+      const rlErr = new Error(`Health check ditunda: Provider rate limit aktif (Backoff ${waitSec}s)`);
+      rlErr.code = 'RATE_LIMITED';
+      rlErr.status = 429;
+      throw rlErr;
+    }
+
+    // Catat ke log metrik health check terpisah (TIDAK menyentuh requestLog regular/priority)
+    recordHealthCheckActivity();
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -662,7 +878,12 @@ async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = REQUEST_TIMEO
 }
 
 /**
- * Health-check terbatas ke endpoint /status API-Football (tidak mengurangi kuota harian)
+ * Health-check terbatas ke endpoint /status API-Football
+ * Menggunakan jalur khusus HEALTH_CHECK:
+ * - Tidak menggunakan isPriority=true
+ * - Tidak memakan jatah 60 request reguler
+ * - Tidak memakan jatah 20 request cadangan match report
+ * - Dibatasi oleh cache 15 menit dan single-flight deduplication
  * @param {object} [options]
  * @returns {Promise<object>}
  */
@@ -684,63 +905,108 @@ async function checkProviderHealth(options = {}) {
     }
   }
 
-  try {
-    const url = `${providerCfg.baseUrl}/status`;
-    const data = await fetchJsonWithTimeout(url, providerCfg.headers, REQUEST_TIMEOUT_MS, true);
-
-    if (data && data.response) {
-      const sub = data.response.subscription || {};
-      const reqs = data.response.requests || {};
-      const acc = data.response.account || {};
-
-      if (typeof reqs.current === 'number' && typeof reqs.limit_day === 'number') {
-        updateRateLimitInfo({
-          requestsRemaining: Math.max(0, reqs.limit_day - reqs.current),
-          requestsLimit: reqs.limit_day
-        });
-      }
-
-      const result = {
-        connected: true,
-        status: 'Connected',
-        plan: sub.plan || 'Free',
-        active: Boolean(sub.active),
-        requestsCurrent: reqs.current ?? 0,
-        requestsLimitDay: reqs.limit_day ?? 100,
-        accountName: acc.firstname ? `${acc.firstname} ${acc.lastname || ''}`.trim() : 'User',
-        checkedAt: new Date().toISOString()
-      };
-
-      memoryCache.set(cacheKey, {
-        data: result,
-        expiresAt: Date.now() + HEALTH_CHECK_TTL_MS
-      });
-
-      updateConnectionHealth({
-        status: 'connected',
-        lastError: null,
-        accountInfo: `${result.plan} Plan`
-      });
-
-      return result;
-    }
-
-    return { connected: true, status: 'Connected', checkedAt: new Date().toISOString() };
-  } catch (err) {
-    const statusMap = {
-      UNAUTHORIZED: 'Unauthorized',
-      RATE_LIMITED: 'Rate Limited',
-      PLAN_RESTRICTION: 'Plan Restriction'
-    };
-    const healthStatus = statusMap[err.code] || 'Unavailable';
-
+  // Jika provider sedang dalam masa backoff rate limit (HTTP 429), jangan bypass meskipun forceRefresh=true
+  const globalState = getGlobalFootballState();
+  const rl = globalState.rateLimit;
+  if (rl && rl.isRateLimited && rl.resetAt && Date.now() < rl.resetAt) {
+    const waitSec = Math.ceil((rl.resetAt - Date.now()) / 1000);
     return {
       connected: false,
-      status: healthStatus,
-      error: err.message,
+      status: 'Rate Limited',
+      error: `Provider rate limit aktif (Backoff ${waitSec}s)`,
       checkedAt: new Date().toISOString()
     };
   }
+
+  // Single-flight deduplication untuk health-check simultan
+  if (inFlightRequests.has(cacheKey)) {
+    return inFlightRequests.get(cacheKey);
+  }
+
+  const executeHealthCheck = async () => {
+    try {
+      syncProviderConfigInvalidation(providerCfg);
+      const url = `${providerCfg.baseUrl}/status`;
+      // PENTING: requestType='HEALTH_CHECK' dan isPriority=false
+      const data = await fetchJsonWithTimeout(url, providerCfg.headers, REQUEST_TIMEOUT_MS, false, 'HEALTH_CHECK');
+
+      if (data && data.response) {
+        const sub = data.response.subscription || {};
+        const reqs = data.response.requests || {};
+        const acc = data.response.account || {};
+
+        if (typeof reqs.current === 'number' && typeof reqs.limit_day === 'number') {
+          updateRateLimitInfo({
+            requestsRemaining: Math.max(0, reqs.limit_day - reqs.current),
+            requestsLimit: reqs.limit_day
+          });
+        }
+
+        const result = {
+          connected: true,
+          status: 'Connected',
+          plan: sub.plan || 'Free',
+          active: Boolean(sub.active),
+          requestsCurrent: reqs.current ?? 0,
+          requestsLimitDay: reqs.limit_day ?? 100,
+          accountName: acc.firstname ? `${acc.firstname} ${acc.lastname || ''}`.trim() : 'User',
+          checkedAt: new Date().toISOString()
+        };
+
+        memoryCache.set(cacheKey, {
+          data: result,
+          expiresAt: Date.now() + HEALTH_CHECK_TTL_MS
+        });
+
+        updateConnectionHealth({
+          status: 'connected',
+          lastError: null,
+          accountInfo: `${result.plan} Plan`
+        });
+
+        return result;
+      }
+
+      const emptyRes = { connected: true, status: 'Connected', checkedAt: new Date().toISOString() };
+      memoryCache.set(cacheKey, {
+        data: emptyRes,
+        expiresAt: Date.now() + HEALTH_CHECK_TTL_MS
+      });
+      return emptyRes;
+    } catch (err) {
+      const statusMap = {
+        UNAUTHORIZED: 'Unauthorized',
+        RATE_LIMITED: 'Rate Limited',
+        PLAN_RESTRICTION: 'Plan Restriction'
+      };
+      const healthStatus = statusMap[err.code] || 'Unavailable';
+
+      const result = {
+        connected: false,
+        status: healthStatus,
+        error: err.message,
+        checkedAt: new Date().toISOString()
+      };
+
+      // Negative Cache (Failure Cache) agar health-check yang gagal tidak spam request baru
+      const failureTtl = (err.code === 'PLAN_RESTRICTION' || err.code === 'UNAUTHORIZED')
+        ? 15 * 60 * 1000
+        : (err.code === 'RATE_LIMITED' && err.retryAfter ? err.retryAfter * 1000 : 3 * 60 * 1000);
+
+      memoryCache.set(cacheKey, {
+        data: result,
+        expiresAt: Date.now() + failureTtl
+      });
+
+      return result;
+    } finally {
+      inFlightRequests.delete(cacheKey);
+    }
+  };
+
+  const promise = executeHealthCheck();
+  inFlightRequests.set(cacheKey, promise);
+  return promise;
 }
 
 /**
@@ -963,6 +1229,10 @@ function createFixturesResult(fixtures = [], meta = {}) {
   result.expiresAt = meta.expiresAt || null;
   result.error = meta.error || null;
   result.unavailableReason = meta.unavailableReason || null;
+  result.failureCategory = meta.failureCategory || null;
+  result.inCooldown = Boolean(meta.inCooldown);
+  result.retryAfter = meta.retryAfter || null;
+  result.nextBudgetAvailableAt = meta.nextBudgetAvailableAt || null;
   result.httpStatus = typeof meta.httpStatus === 'number' ? meta.httpStatus : (result.success ? 200 : 500);
   result.resultsCount = typeof meta.resultsCount === 'number' ? meta.resultsCount : fixtures.length;
   return result;
@@ -1046,7 +1316,63 @@ async function fetchClubFixtures(clubKey, options = {}) {
     }
   }
 
-  // 5. Jalankan Eksekusi HTTP Terisolasi dengan Single-Flight Promise
+  // 5. Cek Failure Cooldown (Negative Cache terpisah per klub dan rentang tanggal)
+  const failureKey = `failure:fixtures:${club.key}:${startDate}:${endDate}`;
+  const activeFailure = getFailureCooldown(failureKey);
+  if (activeFailure && activeFailure.retryAfter > now && !options.forceRefresh) {
+    const remainingSec = Math.ceil((activeFailure.retryAfter - now) / 1000);
+    logRateLimited(
+      `failure_cooldown_${club.key}`,
+      'warn',
+      `[FootballService] Fixture ${club.name} (${startDate} s/d ${endDate}) dalam failure cooldown (${activeFailure.category}, tersisa ${remainingSec}s). HTTP fetch dilewati.`
+    );
+    updateClubSyncState(club.key, {
+      lastAttemptAt: new Date().toISOString(),
+      syncStatus: 'IN_COOLDOWN',
+      syncStatusLabel: `Dalam Cooldown (${activeFailure.category})`,
+      lastError: activeFailure.reason,
+      failureCategory: activeFailure.category,
+      retryAfter: activeFailure.retryAfter,
+      dateRange: `${startDate} s/d ${endDate}`
+    });
+    return createFixturesResult([], {
+      success: false,
+      source: 'none',
+      isMock: false,
+      error: activeFailure.reason,
+      unavailableReason: activeFailure.category,
+      httpStatus: activeFailure.httpStatus || 500,
+      inCooldown: true,
+      retryAfter: activeFailure.retryAfter,
+      resultsCount: 0
+    });
+  }
+
+  // 6. Cek ketersediaan Budget Reguler sebelum memulai in-flight atau HTTP request
+  const budget = isApiBudgetAvailable(false);
+  if (!budget.allowed) {
+    const nextAvail = getNextBudgetAvailableAt(false);
+    updateClubSyncState(club.key, {
+      lastAttemptAt: new Date().toISOString(),
+      syncStatus: 'BUDGET_EXHAUSTED',
+      syncStatusLabel: 'Budget Reguler 24 Jam Tercapai (60/60)',
+      lastError: budget.reason,
+      failureCategory: 'BUDGET_EXHAUSTED',
+      dateRange: `${startDate} s/d ${endDate}`
+    });
+    return createFixturesResult([], {
+      success: false,
+      source: 'none',
+      isMock: false,
+      error: budget.reason,
+      unavailableReason: 'BUDGET_EXHAUSTED',
+      httpStatus: 429,
+      nextBudgetAvailableAt: nextAvail,
+      resultsCount: 0
+    });
+  }
+
+  // 7. Jalankan Eksekusi HTTP Terisolasi dengan Single-Flight Promise
   const executeFetch = async () => {
     const providerCfg = getProviderConfig();
 
@@ -1068,11 +1394,12 @@ async function fetchClubFixtures(clubKey, options = {}) {
     }
 
     try {
+      syncProviderConfigInvalidation(providerCfg);
       // Endpoint /fixtures menggunakan parameter from, to, team, dan timezone=Asia/Jakarta
       // Kompatibel 100% dengan Free Tier API-Football (tanpa parameter 'next')
       const fixturesUrl = `${providerCfg.baseUrl}/fixtures?team=${club.apiFootballId}&from=${encodeURIComponent(startDate)}&to=${encodeURIComponent(endDate)}&timezone=Asia/Jakarta`;
 
-      const fixturesData = await fetchJsonWithTimeout(fixturesUrl, providerCfg.headers, REQUEST_TIMEOUT_MS, false);
+      const fixturesData = await fetchJsonWithTimeout(fixturesUrl, providerCfg.headers, REQUEST_TIMEOUT_MS, false, 'REGULAR');
 
       // P0: Validasi ketat format respons API
       // Respons provider HARUS memiliki properti 'response' berupa Array
@@ -1099,9 +1426,25 @@ async function fetchClubFixtures(clubKey, options = {}) {
         return timeA - timeB;
       });
 
+      // Sukses: Bersihkan failure cooldown untuk key ini
+      deleteFailureCooldown(failureKey);
+      const nowIso = new Date().toISOString();
+
+      updateClubSyncState(club.key, {
+        lastAttemptAt: nowIso,
+        lastSuccessfulSyncAt: nowIso,
+        syncStatus: combined.length > 0 ? 'SUCCESS' : 'EMPTY_SUCCESS',
+        syncStatusLabel: combined.length > 0 ? 'Berhasil Tersinkronisasi' : 'Hasil Kosong (Berhasil)',
+        lastError: null,
+        failureCategory: null,
+        retryAfter: null,
+        dateRange: `${startDate} s/d ${endDate}`,
+        fixturesCount: combined.length
+      });
+
       updateConnectionHealth({
         status: 'connected',
-        lastSuccessfulSyncAt: new Date().toISOString(),
+        lastSuccessfulSyncAt: nowIso,
         lastError: null,
         provider: providerCfg.provider
       });
@@ -1169,24 +1512,55 @@ async function fetchClubFixtures(clubKey, options = {}) {
         resultsCount: combined.length
       });
     } catch (err) {
+      const category = categorizeFixtureError(err);
+      let retryAfter = Date.now() + (5 * 60 * 1000);
+      if (category !== 'BUDGET_EXHAUSTED') {
+        const prevFailure = getFailureRecord(failureKey);
+        const consecutive = (prevFailure?.consecutiveFailures || 0) + 1;
+        const cooldownMs = calculateFailureCooldown(category, consecutive, {
+          retryAfterSec: err.retryAfter
+        });
+        retryAfter = Date.now() + cooldownMs;
+        setFailureCooldown(failureKey, {
+          key: failureKey,
+          clubKey: club.key,
+          startDate,
+          endDate,
+          category,
+          reason: err.message,
+          consecutiveFailures: consecutive,
+          cooldownMs,
+          failedAt: Date.now(),
+          retryAfter,
+          httpStatus: err.status || 500
+        });
+
+        updateClubSyncState(club.key, {
+          lastAttemptAt: new Date().toISOString(),
+          syncStatus: 'FAILED',
+          syncStatusLabel: `Gagal Sinkronisasi (${category})`,
+          lastError: err.message,
+          failureCategory: category,
+          retryAfter,
+          dateRange: `${startDate} s/d ${endDate}`
+        });
+      }
+
       logRateLimited(
         `fetch_fail_${club.key}`,
         'warn',
-        `[FootballService] Gagal fetch API-Football untuk ${club.name}: ${err.message}. Status: UNAVAILABLE.`
+        `[FootballService] Gagal fetch API-Football untuk ${club.name}: ${err.message}. Status: UNAVAILABLE (${category}).`
       );
-      // P0: Provider Error JANGAN disimpan ke persistent cache!
+      // P0: Provider Error JANGAN disimpan ke persistent fixture cache!
       return createFixturesResult([], {
         success: false,
         source: 'none',
         isMock: false,
         error: err.message,
-        unavailableReason: err.code === 'BUDGET_EXHAUSTED'
-          ? 'BUDGET_EXHAUSTED'
-          : (err.code === 'UNAUTHORIZED'
-            ? 'UNAUTHORIZED'
-            : (err.code === 'PLAN_RESTRICTION'
-              ? 'PLAN_RESTRICTION'
-              : (err.status === 429 ? 'RATE_LIMITED' : 'FETCH_FAILED'))),
+        unavailableReason: (category === 'NETWORK_TIMEOUT' || category === 'HTTP_5XX' || category === 'INVALID_RESPONSE' || category === 'FETCH_FAILED')
+          ? 'FETCH_FAILED'
+          : category,
+        failureCategory: category,
         httpStatus: err.status || 500,
         resultsCount: 0
       });
@@ -1210,6 +1584,7 @@ async function fetchClubFixtures(clubKey, options = {}) {
  */
 async function fetchFixtureById(fixtureId, clubKey = null, options = {}) {
   const cacheKey = `fixture_by_id:${fixtureId}`;
+  const failureKey = `failure:fixture_detail:${fixtureId}`;
 
   // 1. Jalur Mock Khusus Test / Simulasi
   if (options.allowMock) {
@@ -1231,7 +1606,8 @@ async function fetchFixtureById(fixtureId, clubKey = null, options = {}) {
           { team: { name: found.awayTeam.name }, statistics: [{ type: 'Ball Possession', value: '46%' }, { type: 'Total Shots', value: 9 }, { type: 'Shots on Goal', value: 3 }] }
         ],
         source: 'mock',
-        isMock: true
+        isMock: true,
+        success: true
       };
     }
     return null;
@@ -1250,6 +1626,43 @@ async function fetchFixtureById(fixtureId, clubKey = null, options = {}) {
     }
   }
 
+  // 4. Cek Global Provider Rate Limit
+  if (isGlobalRateLimited() && !options.forceRefresh) {
+    const rl = getRateLimitInfo();
+    return {
+      success: false,
+      inCooldown: true,
+      retryAfter: rl.resetAt || (Date.now() + 60000),
+      unavailableReason: 'RATE_LIMITED',
+      failureCategory: 'RATE_LIMITED'
+    };
+  }
+
+  // 5. Cek Failure Cooldown Khusus Fixture Detail
+  if (!options.forceRefresh && isFailureCooldownActive(failureKey)) {
+    const cd = getFailureCooldown(failureKey);
+    return {
+      success: false,
+      inCooldown: true,
+      retryAfter: cd?.retryAfter || (Date.now() + 60000),
+      unavailableReason: cd?.category || 'IN_COOLDOWN',
+      failureCategory: cd?.category
+    };
+  }
+
+  // 6. Cek Budget Prioritas (Priority Budget)
+  const budget = isApiBudgetAvailable('PRIORITY');
+  if (!budget.allowed) {
+    const nextAvail = getNextBudgetAvailableAt('PRIORITY');
+    return {
+      success: false,
+      unavailableReason: 'BUDGET_EXHAUSTED',
+      failureCategory: null,
+      retryAfter: nextAvail,
+      nextBudgetAvailableAt: nextAvail
+    };
+  }
+
   const providerCfg = getProviderConfig();
   if (!providerCfg.configured) {
     return null; // Tidak fallback ke mock di jalur produksi
@@ -1257,16 +1670,46 @@ async function fetchFixtureById(fixtureId, clubKey = null, options = {}) {
 
   const executeFetch = async () => {
     try {
+      syncProviderConfigInvalidation(providerCfg);
       const url = `${providerCfg.baseUrl}/fixtures?id=${encodeURIComponent(fixtureId)}`;
-      const data = await fetchJsonWithTimeout(url, providerCfg.headers, REQUEST_TIMEOUT_MS, true);
+      const data = await fetchJsonWithTimeout(url, providerCfg.headers, REQUEST_TIMEOUT_MS, true, 'PRIORITY');
 
-      if (data && Array.isArray(data.response) && data.response.length > 0) {
+      if (data && data.errors && Object.keys(data.errors).length > 0) {
+        const errorDetail = extractApiFootballError(data.errors);
+        if (errorDetail) {
+          const providerErr = new Error(`API-Football Error: ${errorDetail}`);
+          if (errorDetail.toLowerCase().includes('plan')) providerErr.code = 'PLAN_RESTRICTION';
+          else if (errorDetail.toLowerCase().includes('requests')) providerErr.code = 'RATE_LIMITED';
+          else if (errorDetail.toLowerCase().includes('token') || errorDetail.toLowerCase().includes('key')) providerErr.code = 'UNAUTHORIZED';
+          throw providerErr;
+        }
+      }
+
+      if (data && Array.isArray(data.response)) {
+        if (data.response.length === 0) {
+          // Valid empty response
+          deleteFailureCooldown(failureKey);
+          const emptyResult = { success: true, isEmpty: true, data: null };
+          memoryCache.set(cacheKey, {
+            data: emptyResult,
+            source: 'api-football',
+            isMock: false,
+            fetchedAt: new Date().toISOString(),
+            expiresAt: Date.now() + FIXTURES_EMPTY_TTL_MS
+          });
+          return emptyResult;
+        }
+
         const item = data.response[0];
         const detectedClubKey = clubKey ||
           (item.teams?.home?.id === CLUBS.PERSIB.apiFootballId || item.teams?.away?.id === CLUBS.PERSIB.apiFootballId ? 'persib' : 'mancity');
 
         const normalized = normalizeApiFootballFixture(item, detectedClubKey);
         if (normalized) {
+          deleteFailureCooldown(failureKey);
+          normalized.success = true;
+          normalized.isEmpty = false;
+
           let ttl = 15 * 60 * 1000;
           if (normalized.status.isFinished) {
             ttl = MATCH_DETAILS_TTL_MS; // 60 menit jika selesai
@@ -1287,12 +1730,44 @@ async function fetchFixtureById(fixtureId, clubKey = null, options = {}) {
       }
       return null;
     } catch (err) {
+      const category = categorizeFixtureError(err);
+      let retryAfter = Date.now() + (5 * 60 * 1000);
+      let consecutive = 1;
+
+      if (category !== 'BUDGET_EXHAUSTED') {
+        const prevRecord = getFailureRecord(failureKey);
+        consecutive = (prevRecord?.consecutiveFailures || 0) + 1;
+        const cooldownMs = calculateFailureCooldown(category, consecutive, {
+          retryAfterSec: err.retryAfter
+        });
+        retryAfter = Date.now() + cooldownMs;
+        setFailureCooldown(failureKey, {
+          key: failureKey,
+          fixtureId,
+          clubKey,
+          category,
+          reason: err.message,
+          consecutiveFailures: consecutive,
+          cooldownMs,
+          failedAt: Date.now(),
+          retryAfter,
+          httpStatus: err.status || 500
+        });
+      }
+
       logRateLimited(
         `fixture_by_id_fail_${fixtureId}`,
         'warn',
-        `[FootballService] Gagal fetch fixture ID ${fixtureId}: ${err.message}`
+        `[FootballService] Gagal fetch fixture ID ${fixtureId}: ${err.message}. Status: UNAVAILABLE (${category}). Cooldown aktif hingga ${new Date(retryAfter).toISOString()}.`
       );
-      return null;
+
+      return {
+        success: false,
+        unavailableReason: category,
+        failureCategory: category,
+        retryAfter,
+        consecutiveFailures: consecutive
+      };
     } finally {
       inFlightRequests.delete(cacheKey);
     }
@@ -1376,7 +1851,7 @@ async function fetchStandings(competitionId, clubKey, season = 2026, options = {
 
   try {
     const url = `${providerCfg.baseUrl}/standings?league=${encodeURIComponent(competitionId)}&season=${season}`;
-    const data = await fetchJsonWithTimeout(url, providerCfg.headers, REQUEST_TIMEOUT_MS, false);
+    const data = await fetchJsonWithTimeout(url, providerCfg.headers, REQUEST_TIMEOUT_MS, false, 'REGULAR');
 
     if (data && Array.isArray(data.response) && data.response[0]?.league?.standings) {
       const rawStandings = data.response[0].league.standings[0] || [];
@@ -1471,6 +1946,7 @@ module.exports = {
   getFootballApiStatus,
   getProviderConfig,
   checkProviderHealth,
+  parseRetryAfter,
   extractRateLimitHeaders,
   extractApiFootballError,
   fetchJsonWithTimeout,
@@ -1483,5 +1959,8 @@ module.exports = {
   getMockFixtures,
   normalizeApiFootballFixture,
   clearFootballCache,
-  getFootballCacheStatus
+  getFootballCacheStatus,
+  FAILURE_POLICIES,
+  categorizeFixtureError,
+  calculateFailureCooldown
 };
