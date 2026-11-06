@@ -3455,5 +3455,270 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       assert.equal(persibState.failureCategory, 'RATE_LIMITED', 'failureCategory harus RATE_LIMITED');
       assert.equal(persibState.retryAfter, resetEpoch, 'retryAfter pada clubSyncState harus persis resetEpoch');
     });
+
+    test('14l. Klasifikasi PROVIDER_QUOTA_LOW: label kuota menipis, bukan 60/60, tanpa reset karangan, 0 fetch, 0 log, httpStatus null', async () => {
+      const originalFetch = global.fetch;
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_quota_low';
+
+      try {
+        // 1. Simulasikan kuota tersisa 2 request tanpa resetAt valid
+        footballConfig.saveGlobalFootballState({
+          rateLimit: {
+            isRateLimited: false,
+            requestsRemaining: 2,
+            requestsLimit: 100,
+            resetAt: null,
+            provider: 'API-Football',
+            mode: 'paused'
+          },
+          failureCooldowns: {}
+        });
+
+        const initialLogCount = footballConfig.getRollingRequestCount('TOTAL');
+
+        let fetchCalled = false;
+        global.fetch = async () => {
+          fetchCalled = true;
+          throw new Error('fetch() TIDAK BOLEH dipanggil saat PROVIDER_QUOTA_LOW');
+        };
+
+        const result = await footballService.fetchClubFixtures('persib', {
+          forceRefresh: true
+        });
+
+        // 2. Verifikasi hasil fetchClubFixtures
+        assert.equal(result.success, false, 'Result success harus false saat kuota provider menipis');
+        assert.equal(result.unavailableReason, 'PROVIDER_QUOTA_LOW', 'unavailableReason harus PROVIDER_QUOTA_LOW');
+        assert.equal(result.retryAfter, null, 'retryAfter harus null jika resetAt tidak tersedia (jangan mengarang waktu)');
+        assert.equal(result.httpStatus, null, 'httpStatus harus null untuk membedakan penundaan internal dari HTTP 429');
+        assert.equal(result.inCooldown, false, 'inCooldown harus false');
+        assert.equal(fetchCalled, false, 'global.fetch TIDAK BOLEH dipanggil');
+
+        // 3. Verifikasi requestLog tidak bertambah
+        const afterLogCount = footballConfig.getRollingRequestCount('TOTAL');
+        assert.equal(afterLogCount, initialLogCount, 'requestLog TIDAK BOLEH bertambah');
+
+        // 4. Verifikasi tidak membuat failure cooldown
+        const activeCooldowns = footballConfig.getActiveFailureCooldowns();
+        assert.equal(Object.keys(activeCooldowns).length, 0, 'Tidak boleh membuat failure cooldown');
+
+        // 5. Verifikasi clubSyncState
+        const persibState = footballConfig.getClubSyncState('persib');
+        assert.equal(persibState.syncStatus, 'PROVIDER_QUOTA_LOW', 'syncStatus harus PROVIDER_QUOTA_LOW');
+        assert.equal(persibState.failureCategory, 'PROVIDER_QUOTA_LOW', 'failureCategory harus PROVIDER_QUOTA_LOW');
+        assert.ok(!persibState.syncStatusLabel.includes('60/60'), 'Label TIDAK BOLEH menyatakan budget 60/60 habis');
+        assert.ok(persibState.syncStatusLabel.includes('Menipis') || persibState.syncStatusLabel.includes('tersisa'), 'Label harus mengindikasikan kuota provider menipis');
+        assert.equal(persibState.retryAfter, null, 'retryAfter pada clubSyncState harus null');
+
+        // 6. Verifikasi getFootballApiStatus
+        const apiStatus = footballService.getFootballApiStatus();
+        assert.equal(apiStatus.syncStatus, 'PROVIDER_QUOTA_LOW');
+        assert.ok(!apiStatus.syncStatusLabel.includes('60/60'), 'Status API status label TIDAK BOLEH menyatakan 60/60 habis');
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
+
+    test('14m. Konsistensi /football-setup status: ringkasan global menampilkan kuota menipis, scheduler tidak normal, tanpa hitungan mundur palsu', async () => {
+      const originalFetch = global.fetch;
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_quota_low_cmd';
+
+      let fetchCallCount = 0;
+      global.fetch = async () => {
+        fetchCallCount++;
+        throw new Error('fetch() TIDAK BOLEH dipanggil selama pengujian PROVIDER_QUOTA_LOW');
+      };
+
+      try {
+        // 1. Simulasikan kondisi kuota provider tersisa 2 request, resetAt: null
+        footballConfig.saveGlobalFootballState({
+          rateLimit: {
+            isRateLimited: false,
+            requestsRemaining: 2,
+            requestsLimit: 100,
+            resetAt: null,
+            provider: 'API-Football',
+            mode: 'paused'
+          },
+          failureCooldowns: {}
+        });
+
+        // Jalankan fetchClubFixtures dengan forceRefresh: true agar melewati cache dan clubSyncState berstatus PROVIDER_QUOTA_LOW
+        await footballService.fetchClubFixtures('persib', { forceRefresh: true });
+        await footballService.fetchClubFixtures('mancity', { forceRefresh: true });
+
+        // Pastikan scheduler aktif untuk pengujian display
+        const testClient = { guilds: { cache: new Map() } };
+        footballScheduler.startFootballScheduler(testClient);
+
+        let replyData = null;
+        const mockInteraction = {
+          guild: mockGuild,
+          user: { id: 'admin-1', tag: 'Admin#0001' },
+          member: { id: 'admin-1', permissions: { has: () => true } },
+          options: { getSubcommand: () => 'status' },
+          deferred: false,
+          replied: false,
+          deferReply: async () => {},
+          editReply: async (p) => { replyData = p; }
+        };
+
+        await footballSetupCmd.execute(mockInteraction);
+
+        assert.ok(replyData && replyData.embeds && replyData.embeds.length > 0, 'Embed status harus dikirim');
+        const desc = replyData.embeds[0].data.description;
+
+        // A. Ringkasan Sinkronisasi (syncDisplay): harus menampilkan kuota provider menipis & request non-prioritas ditunda
+        assert.ok(desc.includes('Kuota Provider Menipis (Request Non-Prioritas Ditunda)'),
+          'syncDisplay harus menampilkan informasi kuota provider menipis dan request non-prioritas ditunda');
+
+        // B. Scheduler Display: TIDAK BOLEH menampilkan 'Berjalan Normal'
+        assert.ok(!desc.includes('Berjalan Normal (Heartbeat 60s)'),
+          'Scheduler display TIDAK BOLEH menampilkan Berjalan Normal saat kuota menipis');
+        assert.ok(desc.includes('Discovery Terjeda (Kuota Provider Menipis)'),
+          'Scheduler display harus menampilkan discovery terjeda karena kuota provider menipis');
+
+        // C. Hitungan mundur palsu: saat retryAfter null, TIDAK BOLEH ada countdown 'Reset dalam'
+        assert.ok(!desc.includes('Reset dalam'),
+          'Scheduler display TIDAK BOLEH menampilkan hitungan mundur palsu saat retryAfter null');
+
+        // D. Periksa jika retryAfter memiliki timestamp di masa depan
+        const futureReset = Date.now() + 45000;
+        footballConfig.saveGlobalFootballState({
+          rateLimit: {
+            isRateLimited: false,
+            requestsRemaining: 2,
+            requestsLimit: 100,
+            resetAt: futureReset,
+            provider: 'API-Football',
+            mode: 'paused'
+          }
+        });
+        await footballService.fetchClubFixtures('persib', { forceRefresh: true });
+
+        let replyWithReset = null;
+        const mockInteractionReset = {
+          ...mockInteraction,
+          editReply: async (p) => { replyWithReset = p; }
+        };
+        await footballSetupCmd.execute(mockInteractionReset);
+
+        const descWithReset = replyWithReset.embeds[0].data.description;
+        assert.ok(descWithReset.includes('Reset dalam'), 'Scheduler display harus menampilkan estimasi reset ketika retryAfter valid');
+
+        // E. Verifikasi 0 pemanggilan fetch HTTP
+        assert.equal(fetchCallCount, 0, 'global.fetch TIDAK BOLEH dipanggil selama pengujian /football-setup status');
+      } finally {
+        footballScheduler.stopFootballScheduler();
+        global.fetch = originalFetch;
+      }
+    });
+
+    test('14n. Idempotensi state write saat PROVIDER_QUOTA_LOW: pemanggilan berulang 0 disk write & lastAttemptAt tetap, tapi update saat kondisi kuota/reset berubah', async () => {
+      const originalFetch = global.fetch;
+      const stateFilePath = path.join(__dirname, '../data/football-state.json');
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_idempotent_quota';
+
+      let fetchCallCount = 0;
+      global.fetch = async () => {
+        fetchCallCount++;
+        throw new Error('fetch() TIDAK BOLEH dipanggil selama pengujian idempotensi PROVIDER_QUOTA_LOW');
+      };
+
+      try {
+        // 1. Simulasikan kuota tersisa 2 request, resetAt: null
+        footballConfig.saveGlobalFootballState({
+          rateLimit: {
+            isRateLimited: false,
+            requestsRemaining: 2,
+            requestsLimit: 100,
+            resetAt: null,
+            provider: 'API-Football',
+            mode: 'paused'
+          },
+          failureCooldowns: {}
+        });
+
+        // Panggilan pertama (forceRefresh: true): mencatat status PROVIDER_QUOTA_LOW
+        const res1 = await footballService.fetchClubFixtures('persib', { forceRefresh: true });
+        assert.equal(res1.unavailableReason, 'PROVIDER_QUOTA_LOW');
+        assert.equal(res1.httpStatus, null);
+
+        const stateSnapBefore = fs.readFileSync(stateFilePath);
+        const persibBefore = footballConfig.getClubSyncState('persib');
+        const initialAttemptAt = persibBefore.lastAttemptAt;
+        assert.ok(initialAttemptAt, 'lastAttemptAt pertama harus ada');
+
+        // Beri sedikit jeda waktu (10ms) agar jika terupdate timestamp akan berbeda
+        await new Promise(r => setTimeout(r, 10));
+
+        // 2. Panggilan kedua dengan kondisi kuota IDENTIK dan forceRefresh: true (simulasi scheduler heartbeat 60s)
+        const res2 = await footballService.fetchClubFixtures('persib', { forceRefresh: true });
+        assert.equal(res2.unavailableReason, 'PROVIDER_QUOTA_LOW');
+        assert.equal(res2.httpStatus, null);
+
+        const stateSnapAfter = fs.readFileSync(stateFilePath);
+        const persibAfter = footballConfig.getClubSyncState('persib');
+
+        // Verifikasi: 0 penulisan file ke disk & lastAttemptAt TIDAK BERUBAH
+        assert.equal(Buffer.compare(stateSnapBefore, stateSnapAfter), 0,
+          'File football-state.json TIDAK BOLEH ditulis ulang saat kondisi kuota tetap identik');
+        assert.equal(persibAfter.lastAttemptAt, initialAttemptAt,
+          'lastAttemptAt TIDAK BOLEH diperbarui tanpa perubahan kondisi yang bermakna');
+
+        // 3. Ubah sisa kuota (misalnya berkurang menjadi 1 request)
+        footballConfig.saveGlobalFootballState({
+          rateLimit: {
+            isRateLimited: false,
+            requestsRemaining: 1,
+            requestsLimit: 100,
+            resetAt: null,
+            provider: 'API-Football',
+            mode: 'paused'
+          }
+        });
+
+        await new Promise(r => setTimeout(r, 10));
+
+        // Panggilan ketiga (forceRefresh: true): kondisi kuota berubah nyata (2 -> 1)
+        const res3 = await footballService.fetchClubFixtures('persib', { forceRefresh: true });
+        assert.equal(res3.unavailableReason, 'PROVIDER_QUOTA_LOW');
+
+        const persibUpdatedQuota = footballConfig.getClubSyncState('persib');
+        assert.ok(persibUpdatedQuota.syncStatusLabel.includes('1 tersisa'),
+          'syncStatusLabel harus diperbarui mencerminkan kuota 1 tersisa');
+        assert.ok(persibUpdatedQuota.lastError.includes('(1)'),
+          'lastError harus mencerminkan sisa kuota 1');
+        assert.notEqual(persibUpdatedQuota.lastAttemptAt, initialAttemptAt,
+          'lastAttemptAt HARUS diperbarui ketika sisa kuota berubah secara nyata');
+
+        // 4. Ubah resetAt menjadi valid timestamp di masa depan
+        const futureReset = Date.now() + 60000;
+        footballConfig.saveGlobalFootballState({
+          rateLimit: {
+            isRateLimited: false,
+            requestsRemaining: 1,
+            requestsLimit: 100,
+            resetAt: futureReset,
+            provider: 'API-Football',
+            mode: 'paused'
+          }
+        });
+
+        // Panggilan keempat (forceRefresh: true): resetAt berubah
+        await footballService.fetchClubFixtures('persib', { forceRefresh: true });
+        const persibUpdatedReset = footballConfig.getClubSyncState('persib');
+        assert.equal(persibUpdatedReset.retryAfter, futureReset,
+          'retryAfter harus diperbarui ketika resetAt berubah');
+
+        // 5. Verifikasi 0 pemanggilan fetch HTTP
+        assert.equal(fetchCallCount, 0, 'global.fetch TIDAK BOLEH dipanggil pada seluruh pemanggilan forceRefresh');
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
   });
 });

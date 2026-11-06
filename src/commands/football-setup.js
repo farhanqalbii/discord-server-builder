@@ -218,6 +218,12 @@ module.exports = {
       } else if (persibSync && persibSync.syncStatus === 'IN_COOLDOWN') {
         const waitSec = Math.max(1, Math.ceil(((persibSync.retryAfter || Date.now()) - Date.now()) / 1000));
         nextPersibText = `⚠️ *Jadwal dalam cooldown (${persibSync.failureCategory || 'Backoff'}). Retry otomatis dalam ${waitSec} detik.*`;
+      } else if (persibSync && persibSync.syncStatus === 'PROVIDER_QUOTA_LOW') {
+        const waitSec = (persibSync.retryAfter && typeof persibSync.retryAfter === 'number' && persibSync.retryAfter > Date.now())
+          ? Math.ceil((persibSync.retryAfter - Date.now()) / 1000)
+          : null;
+        const resetInfo = waitSec ? ` Retry otomatis dalam ${waitSec} detik.` : '';
+        nextPersibText = `⚠️ *Sinkronisasi ditunda: Kuota provider tersisa sangat sedikit. Request non-prioritas ditunda.${resetInfo}*`;
       } else if (persibSync && persibSync.syncStatus === 'BUDGET_EXHAUSTED') {
         nextPersibText = `⚠️ *Sinkronisasi ditunda: Budget reguler 24 jam tercapai (60/60).*`;
       } else if (persibSync && persibSync.syncStatus === 'FAILED') {
@@ -237,6 +243,12 @@ module.exports = {
       } else if (citySync && citySync.syncStatus === 'IN_COOLDOWN') {
         const waitSec = Math.max(1, Math.ceil(((citySync.retryAfter || Date.now()) - Date.now()) / 1000));
         nextCityText = `⚠️ *Jadwal dalam cooldown (${citySync.failureCategory || 'Backoff'}). Retry otomatis dalam ${waitSec} detik.*`;
+      } else if (citySync && citySync.syncStatus === 'PROVIDER_QUOTA_LOW') {
+        const waitSec = (citySync.retryAfter && typeof citySync.retryAfter === 'number' && citySync.retryAfter > Date.now())
+          ? Math.ceil((citySync.retryAfter - Date.now()) / 1000)
+          : null;
+        const resetInfo = waitSec ? ` Retry otomatis dalam ${waitSec} detik.` : '';
+        nextCityText = `⚠️ *Sinkronisasi ditunda: Kuota provider tersisa sangat sedikit. Request non-prioritas ditunda.${resetInfo}*`;
       } else if (citySync && citySync.syncStatus === 'BUDGET_EXHAUSTED') {
         nextCityText = `⚠️ *Sinkronisasi ditunda: Budget reguler 24 jam tercapai (60/60).*`;
       } else if (citySync && citySync.syncStatus === 'FAILED') {
@@ -273,6 +285,10 @@ module.exports = {
         const first = cooldownEntries[0];
         const waitSec = first ? Math.ceil((first.retryAfter - Date.now()) / 1000) : 0;
         syncDisplay = `🟡 Sedang Dalam Cooldown (${first?.category || 'Backoff'} - ${Math.max(1, waitSec)}s tersisa)`;
+      } else if (apiStatus.syncStatus === 'PROVIDER_QUOTA_LOW') {
+        syncDisplay = '🟡 Kuota Provider Menipis (Request Non-Prioritas Ditunda)';
+      } else if (apiStatus.syncStatus === 'BUDGET_EXHAUSTED') {
+        syncDisplay = '🟡 Budget Reguler 24 Jam Tercapai (60/60)';
       } else if (apiStatus.syncStatus === 'FAILED') {
         syncDisplay = `🔴 Gagal Sinkronisasi (${apiStatus.lastError || 'Terjadi Kesalahan'})`;
       }
@@ -280,7 +296,14 @@ module.exports = {
       // 3. Scheduler Status
       let schedulerDisplay = '🔴 Nonaktif';
       if (schedulerStatus) {
-        if (apiStatus.regularBudgetCount >= 60) {
+        if (apiStatus.syncStatus === 'PROVIDER_QUOTA_LOW') {
+          const retryAfter = apiStatus.retryAfter || (apiStatus.clubSync?.persib?.retryAfter) || (apiStatus.clubSync?.mancity?.retryAfter) || null;
+          const waitSec = (retryAfter && typeof retryAfter === 'number' && retryAfter > Date.now())
+            ? Math.ceil((retryAfter - Date.now()) / 1000)
+            : null;
+          const resetText = waitSec ? ` (Reset dalam ${waitSec}s)` : '';
+          schedulerDisplay = `🟡 Berjalan — Discovery Terjeda (Kuota Provider Menipis)${resetText}`;
+        } else if (apiStatus.regularBudgetCount >= 60) {
           const availText = apiStatus.nextRegularBudgetAvailableAt
             ? new Date(apiStatus.nextRegularBudgetAvailableAt).toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB'
             : 'Menunggu rolling 24h';

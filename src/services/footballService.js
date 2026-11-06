@@ -505,6 +505,7 @@ function getFootballApiStatus() {
   const clubs = [persibSync, citySync];
   const hasFailure = clubs.some(c => c.syncStatus === 'FAILED');
   const hasCooldown = Object.keys(activeCooldowns).length > 0 || clubs.some(c => c.syncStatus === 'IN_COOLDOWN');
+  const hasProviderQuotaLow = clubs.some(c => c.syncStatus === 'PROVIDER_QUOTA_LOW');
   const hasBudgetExhausted = clubs.some(c => c.syncStatus === 'BUDGET_EXHAUSTED');
   const allSuccess = clubs.every(c => c.syncStatus === 'SUCCESS' || c.syncStatus === 'EMPTY_SUCCESS');
   const anySuccess = clubs.some(c => c.syncStatus === 'SUCCESS' || c.syncStatus === 'EMPTY_SUCCESS');
@@ -515,6 +516,9 @@ function getFootballApiStatus() {
   } else if (hasCooldown) {
     syncStatus = 'IN_COOLDOWN';
     syncStatusLabel = 'Dalam Failure Cooldown (Currently In Cooldown)';
+  } else if (hasProviderQuotaLow) {
+    syncStatus = 'PROVIDER_QUOTA_LOW';
+    syncStatusLabel = 'Kuota Provider Menipis (Request Non-Prioritas Ditunda)';
   } else if (hasBudgetExhausted) {
     syncStatus = 'BUDGET_EXHAUSTED';
     syncStatusLabel = 'Budget Reguler Tercapai (60/60)';
@@ -547,6 +551,14 @@ function getFootballApiStatus() {
 
     const latestSuccessfulSyncAt = persibSync.lastSuccessfulSyncAt || citySync.lastSuccessfulSyncAt || connHealth.lastSuccessfulSyncAt;
 
+    const retryAfter = (persibSync.retryAfter && persibSync.retryAfter > Date.now())
+      ? persibSync.retryAfter
+      : (citySync.retryAfter && citySync.retryAfter > Date.now())
+        ? citySync.retryAfter
+        : (rateLimit.resetAt && rateLimit.resetAt > Date.now())
+          ? rateLimit.resetAt
+          : null;
+
     return {
       configured: true,
       provider: providerCfg.displayName,
@@ -572,6 +584,7 @@ function getFootballApiStatus() {
       healthCheckCount,
       nextRegularBudgetAvailableAt: nextRegAvail,
       activeCooldowns,
+      retryAfter,
       clubSync: {
         persib: persibSync,
         mancity: citySync
@@ -1233,7 +1246,7 @@ function createFixturesResult(fixtures = [], meta = {}) {
   result.inCooldown = Boolean(meta.inCooldown);
   result.retryAfter = meta.retryAfter || null;
   result.nextBudgetAvailableAt = meta.nextBudgetAvailableAt || null;
-  result.httpStatus = typeof meta.httpStatus === 'number' ? meta.httpStatus : (result.success ? 200 : 500);
+  result.httpStatus = meta.httpStatus !== undefined ? meta.httpStatus : (result.success ? 200 : 500);
   result.resultsCount = typeof meta.resultsCount === 'number' ? meta.resultsCount : fixtures.length;
   return result;
 }
@@ -1373,6 +1386,47 @@ async function fetchClubFixtures(clubKey, options = {}) {
         httpStatus: 429,
         inCooldown: true,
         retryAfter: resetTime,
+        resultsCount: 0
+      });
+    }
+
+    if (budget.rejectionType === 'PROVIDER_QUOTA_LOW') {
+      const rl = getRateLimitInfo();
+      const validReset = (rl.resetAt && typeof rl.resetAt === 'number' && rl.resetAt > Date.now()) ? rl.resetAt : null;
+      const remainingQuota = typeof rl.requestsRemaining === 'number' ? rl.requestsRemaining : '≤ 3';
+      const label = `Kuota Provider Menipis (${remainingQuota} tersisa). Request Non-Prioritas Ditunda.`;
+
+      const prevSync = getClubSyncState(club.key);
+      const isUnchanged = prevSync &&
+        prevSync.syncStatus === 'PROVIDER_QUOTA_LOW' &&
+        prevSync.failureCategory === 'PROVIDER_QUOTA_LOW' &&
+        prevSync.syncStatusLabel === label &&
+        prevSync.retryAfter === validReset &&
+        prevSync.lastError === budget.reason &&
+        prevSync.dateRange === `${startDate} s/d ${endDate}`;
+
+      if (!isUnchanged) {
+        updateClubSyncState(club.key, {
+          lastAttemptAt: new Date().toISOString(),
+          syncStatus: 'PROVIDER_QUOTA_LOW',
+          syncStatusLabel: label,
+          lastError: budget.reason,
+          failureCategory: 'PROVIDER_QUOTA_LOW',
+          retryAfter: validReset,
+          dateRange: `${startDate} s/d ${endDate}`
+        });
+      }
+
+      return createFixturesResult([], {
+        success: false,
+        source: 'none',
+        isMock: false,
+        error: budget.reason,
+        unavailableReason: 'PROVIDER_QUOTA_LOW',
+        httpStatus: null,
+        inCooldown: false,
+        retryAfter: validReset,
+        nextBudgetAvailableAt: null,
         resultsCount: 0
       });
     }
