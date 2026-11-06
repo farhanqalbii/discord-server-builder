@@ -120,6 +120,9 @@ function categorizeFixtureError(err) {
   return 'FETCH_FAILED';
 }
 
+// Batas maksimum retry-after aman (7 hari = 604.800 detik)
+const MAX_RETRY_AFTER_SEC = 7 * 24 * 60 * 60;
+
 /**
  * Menghitung durasi failure cooldown dengan exponential backoff dan jitter
  * @param {string} category
@@ -129,8 +132,12 @@ function categorizeFixtureError(err) {
  */
 function calculateFailureCooldown(category, consecutiveFailures = 1, options = {}) {
   const policy = FAILURE_POLICIES[category] || FAILURE_POLICIES.FETCH_FAILED;
-  if (category === 'RATE_LIMITED' && typeof options.retryAfterSec === 'number' && options.retryAfterSec > 0) {
-    return options.retryAfterSec * 1000;
+  if (category === 'RATE_LIMITED' && typeof options.retryAfterSec === 'number' && Number.isFinite(options.retryAfterSec) && options.retryAfterSec > 0) {
+    const rawMs = options.retryAfterSec * 1000;
+    if (Number.isFinite(rawMs) && rawMs <= MAX_RETRY_AFTER_SEC * 1000) {
+      return rawMs;
+    }
+    return 60 * 1000;
   }
   const factor = Math.pow(2, Math.max(0, consecutiveFailures - 1));
   const base = Math.min(policy.initialMs * factor, policy.maxMs);
@@ -549,7 +556,28 @@ function getFootballApiStatus() {
       ? `${rateLimit.requestsRemaining}/${rateLimit.requestsLimit || '100'} req (Mode: ${rateLimit.mode || 'normal'})`
       : 'Belum Tersinkronisasi';
 
-    const latestSuccessfulSyncAt = persibSync.lastSuccessfulSyncAt || citySync.lastSuccessfulSyncAt || connHealth.lastSuccessfulSyncAt;
+    const parseTimestampMs = (val) => {
+      if (!val) return null;
+      const ms = typeof val === 'number' ? val : new Date(val).getTime();
+      return (typeof ms === 'number' && Number.isFinite(ms)) ? ms : null;
+    };
+
+    const syncCandidates = [
+      persibSync.lastSuccessfulSyncAt,
+      citySync.lastSuccessfulSyncAt,
+      connHealth.lastSuccessfulSyncAt
+    ].filter(Boolean);
+
+    let latestSuccessfulSyncAt = null;
+    let maxSyncMs = -1;
+
+    for (const cand of syncCandidates) {
+      const ms = parseTimestampMs(cand);
+      if (ms !== null && ms > maxSyncMs) {
+        maxSyncMs = ms;
+        latestSuccessfulSyncAt = cand;
+      }
+    }
 
     const isFutureTimestamp = (value) =>
       typeof value === 'number' &&
@@ -683,16 +711,22 @@ function parseRetryAfter(headerValue) {
 
   // 1. Cek delta-seconds (misal "120")
   const seconds = Number(trimmed);
-  if (!isNaN(seconds)) {
+  if (Number.isFinite(seconds)) {
+    // Tolak nilai tidak masuk akal atau terlalu besar (misal 1e308, float overflow)
+    if (Math.abs(seconds) > MAX_RETRY_AFTER_SEC) return null;
     if (seconds <= 0) return 1; // Fallback minimal 1 detik cegah loop retry 0
     return Math.floor(seconds);
   }
 
   // 2. Cek HTTP-date (misal "Wed, 21 Oct 2026 07:28:00 GMT")
   const parsedDate = Date.parse(trimmed);
-  if (!isNaN(parsedDate)) {
+  if (!isNaN(parsedDate) && Number.isFinite(parsedDate)) {
     const diffSec = Math.ceil((parsedDate - Date.now()) / 1000);
-    return Math.max(1, diffSec);
+    if (Number.isFinite(diffSec)) {
+      // Tolak HTTP-date di masa depan yang terlalu jauh (> 7 hari)
+      if (diffSec > MAX_RETRY_AFTER_SEC) return null;
+      return Math.max(1, diffSec);
+    }
   }
 
   return null;
@@ -715,15 +749,15 @@ function extractRateLimitHeaders(headers) {
   const result = {};
   if (limitRaw !== null && limitRaw !== undefined) {
     const parsed = parseInt(limitRaw, 10);
-    if (!isNaN(parsed)) result.requestsLimit = parsed;
+    if (!isNaN(parsed) && Number.isFinite(parsed)) result.requestsLimit = parsed;
   }
   if (remainingRaw !== null && remainingRaw !== undefined) {
     const parsed = parseInt(remainingRaw, 10);
-    if (!isNaN(parsed)) result.requestsRemaining = parsed;
+    if (!isNaN(parsed) && Number.isFinite(parsed)) result.requestsRemaining = parsed;
   }
   if (retryAfterRaw !== null && retryAfterRaw !== undefined) {
     const parsed = parseRetryAfter(String(retryAfterRaw));
-    if (parsed !== null) result.retryAfter = parsed;
+    if (parsed !== null && Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_RETRY_AFTER_SEC) result.retryAfter = parsed;
   }
 
   return result;
@@ -760,7 +794,7 @@ async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = REQUEST_TIMEO
     // Jalur khusus Health Check: Terisolasi dari internal budget reguler & prioritas
     const globalState = getGlobalFootballState();
     const rl = globalState.rateLimit;
-    if (rl.isRateLimited && rl.resetAt && Date.now() < rl.resetAt) {
+    if (rl.isRateLimited && typeof rl.resetAt === 'number' && Number.isFinite(rl.resetAt) && Date.now() < rl.resetAt) {
       const waitSec = Math.ceil((rl.resetAt - Date.now()) / 1000);
       const rlErr = new Error(`Health check ditunda: Provider rate limit aktif (Backoff ${waitSec}s)`);
       rlErr.code = 'RATE_LIMITED';
@@ -801,11 +835,17 @@ async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = REQUEST_TIMEO
 
     // 4. Tangani respons HTTP 429 Too Many Requests
     if (res.status === 429) {
-      const retrySec = rlInfo.retryAfter || 60;
+      const retrySec = (typeof rlInfo.retryAfter === 'number' && Number.isFinite(rlInfo.retryAfter) && rlInfo.retryAfter > 0 && rlInfo.retryAfter <= MAX_RETRY_AFTER_SEC)
+        ? rlInfo.retryAfter
+        : 60;
+      const rawResetAt = Date.now() + (retrySec * 1000);
+      const safeResetAt = (typeof rawResetAt === 'number' && Number.isFinite(rawResetAt) && rawResetAt > Date.now() && rawResetAt <= Date.now() + (MAX_RETRY_AFTER_SEC * 1000))
+        ? rawResetAt
+        : Date.now() + 60000;
       updateRateLimitInfo({
         isRateLimited: true,
         retryAfter: retrySec,
-        resetAt: Date.now() + (retrySec * 1000)
+        resetAt: safeResetAt
       });
       updateConnectionHealth({ status: 'rate_limited', lastError: `HTTP 429 (Backoff ${retrySec}s)` });
       logRateLimited(
@@ -928,7 +968,7 @@ async function checkProviderHealth(options = {}) {
   // Jika provider sedang dalam masa backoff rate limit (HTTP 429), jangan bypass meskipun forceRefresh=true
   const globalState = getGlobalFootballState();
   const rl = globalState.rateLimit;
-  if (rl && rl.isRateLimited && rl.resetAt && Date.now() < rl.resetAt) {
+  if (rl && rl.isRateLimited && typeof rl.resetAt === 'number' && Number.isFinite(rl.resetAt) && Date.now() < rl.resetAt) {
     const waitSec = Math.ceil((rl.resetAt - Date.now()) / 1000);
     return {
       connected: false,
@@ -1009,13 +1049,19 @@ async function checkProviderHealth(options = {}) {
       };
 
       // Negative Cache (Failure Cache) agar health-check yang gagal tidak spam request baru
-      const failureTtl = (err.code === 'PLAN_RESTRICTION' || err.code === 'UNAUTHORIZED')
+      const rawFailureTtl = (err.code === 'PLAN_RESTRICTION' || err.code === 'UNAUTHORIZED')
         ? 15 * 60 * 1000
-        : (err.code === 'RATE_LIMITED' && err.retryAfter ? err.retryAfter * 1000 : 3 * 60 * 1000);
+        : (err.code === 'RATE_LIMITED' && typeof err.retryAfter === 'number' && Number.isFinite(err.retryAfter) && err.retryAfter > 0 && err.retryAfter <= MAX_RETRY_AFTER_SEC
+          ? err.retryAfter * 1000
+          : 3 * 60 * 1000);
+
+      const safeFailureTtl = (typeof rawFailureTtl === 'number' && Number.isFinite(rawFailureTtl) && rawFailureTtl > 0 && rawFailureTtl <= MAX_RETRY_AFTER_SEC * 1000)
+        ? rawFailureTtl
+        : (3 * 60 * 1000);
 
       memoryCache.set(cacheKey, {
         data: result,
-        expiresAt: Date.now() + failureTtl
+        expiresAt: Date.now() + safeFailureTtl
       });
 
       return result;
@@ -1339,7 +1385,7 @@ async function fetchClubFixtures(clubKey, options = {}) {
   // 5. Cek Failure Cooldown (Negative Cache terpisah per klub dan rentang tanggal)
   const failureKey = `failure:fixtures:${club.key}:${startDate}:${endDate}`;
   const activeFailure = getFailureCooldown(failureKey);
-  if (activeFailure && activeFailure.retryAfter > now && !options.forceRefresh) {
+  if (activeFailure && typeof activeFailure.retryAfter === 'number' && Number.isFinite(activeFailure.retryAfter) && activeFailure.retryAfter > now && !options.forceRefresh) {
     const remainingSec = Math.ceil((activeFailure.retryAfter - now) / 1000);
     logRateLimited(
       `failure_cooldown_${club.key}`,
@@ -1373,7 +1419,10 @@ async function fetchClubFixtures(clubKey, options = {}) {
   if (!budget.allowed) {
     if (budget.rejectionType === 'RATE_LIMITED' || isGlobalRateLimited()) {
       const rl = getRateLimitInfo();
-      const resetTime = budget.retryAfter || rl.resetAt || (Date.now() + 60000);
+      const rawReset = budget.retryAfter || rl.resetAt;
+      const resetTime = (typeof rawReset === 'number' && Number.isFinite(rawReset) && rawReset > Date.now())
+        ? rawReset
+        : (Date.now() + 60000);
       const waitSec = Math.max(1, Math.ceil((resetTime - Date.now()) / 1000));
       updateClubSyncState(club.key, {
         lastAttemptAt: new Date().toISOString(),
@@ -1399,7 +1448,7 @@ async function fetchClubFixtures(clubKey, options = {}) {
 
     if (budget.rejectionType === 'PROVIDER_QUOTA_LOW') {
       const rl = getRateLimitInfo();
-      const validReset = (rl.resetAt && typeof rl.resetAt === 'number' && rl.resetAt > Date.now()) ? rl.resetAt : null;
+      const validReset = (rl.resetAt && typeof rl.resetAt === 'number' && Number.isFinite(rl.resetAt) && rl.resetAt > Date.now()) ? rl.resetAt : null;
       const remainingQuota = typeof rl.requestsRemaining === 'number' ? rl.requestsRemaining : '≤ 3';
       const label = `Kuota Provider Menipis (${remainingQuota} tersisa). Request Non-Prioritas Ditunda.`;
 
@@ -1615,7 +1664,10 @@ async function fetchClubFixtures(clubKey, options = {}) {
         const cooldownMs = calculateFailureCooldown(category, consecutive, {
           retryAfterSec: err.retryAfter
         });
-        retryAfter = Date.now() + cooldownMs;
+        const safeCooldownMs = (typeof cooldownMs === 'number' && Number.isFinite(cooldownMs) && cooldownMs > 0)
+          ? cooldownMs
+          : (5 * 60 * 1000);
+        retryAfter = Date.now() + safeCooldownMs;
         setFailureCooldown(failureKey, {
           key: failureKey,
           clubKey: club.key,
@@ -1624,7 +1676,7 @@ async function fetchClubFixtures(clubKey, options = {}) {
           category,
           reason: err.message,
           consecutiveFailures: consecutive,
-          cooldownMs,
+          cooldownMs: safeCooldownMs,
           failedAt: Date.now(),
           retryAfter,
           httpStatus: err.status || 500
@@ -1724,10 +1776,14 @@ async function fetchFixtureById(fixtureId, clubKey = null, options = {}) {
   // 4. Cek Global Provider Rate Limit
   if (isGlobalRateLimited() && !options.forceRefresh) {
     const rl = getRateLimitInfo();
+    const rawReset = rl.resetAt;
+    const safeReset = (typeof rawReset === 'number' && Number.isFinite(rawReset) && rawReset > Date.now())
+      ? rawReset
+      : (Date.now() + 60000);
     return {
       success: false,
       inCooldown: true,
-      retryAfter: rl.resetAt || (Date.now() + 60000),
+      retryAfter: safeReset,
       unavailableReason: 'RATE_LIMITED',
       failureCategory: 'RATE_LIMITED'
     };
@@ -1736,10 +1792,14 @@ async function fetchFixtureById(fixtureId, clubKey = null, options = {}) {
   // 5. Cek Failure Cooldown Khusus Fixture Detail
   if (!options.forceRefresh && isFailureCooldownActive(failureKey)) {
     const cd = getFailureCooldown(failureKey);
+    const rawCdReset = cd?.retryAfter;
+    const safeCdReset = (typeof rawCdReset === 'number' && Number.isFinite(rawCdReset) && rawCdReset > Date.now())
+      ? rawCdReset
+      : (Date.now() + 60000);
     return {
       success: false,
       inCooldown: true,
-      retryAfter: cd?.retryAfter || (Date.now() + 60000),
+      retryAfter: safeCdReset,
       unavailableReason: cd?.category || 'IN_COOLDOWN',
       failureCategory: cd?.category
     };
@@ -1835,7 +1895,10 @@ async function fetchFixtureById(fixtureId, clubKey = null, options = {}) {
         const cooldownMs = calculateFailureCooldown(category, consecutive, {
           retryAfterSec: err.retryAfter
         });
-        retryAfter = Date.now() + cooldownMs;
+        const safeCooldownMs = (typeof cooldownMs === 'number' && Number.isFinite(cooldownMs) && cooldownMs > 0)
+          ? cooldownMs
+          : (5 * 60 * 1000);
+        retryAfter = Date.now() + safeCooldownMs;
         setFailureCooldown(failureKey, {
           key: failureKey,
           fixtureId,
@@ -1843,7 +1906,7 @@ async function fetchFixtureById(fixtureId, clubKey = null, options = {}) {
           category,
           reason: err.message,
           consecutiveFailures: consecutive,
-          cooldownMs,
+          cooldownMs: safeCooldownMs,
           failedAt: Date.now(),
           retryAfter,
           httpStatus: err.status || 500

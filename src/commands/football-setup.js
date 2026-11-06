@@ -216,10 +216,11 @@ module.exports = {
           : 'Data Cache Sebelumnya';
         nextPersibText = `**${next.homeTeam?.name || 'Persib'}** vs **${next.awayTeam?.name || 'Lawan'}** (${badge})\n🏆 ${next.competition?.name || 'Kompetisi'}\n📅 ${next.formattedDateId || next.kickOffUtc} (${next.timeWib || ''})\n*(Data Terakhir Diketahui: ${syncTimeLabel})*`;
       } else if (persibSync && persibSync.syncStatus === 'IN_COOLDOWN') {
-        const waitSec = Math.max(1, Math.ceil(((persibSync.retryAfter || Date.now()) - Date.now()) / 1000));
+        const isFiniteRetry = typeof persibSync.retryAfter === 'number' && Number.isFinite(persibSync.retryAfter) && persibSync.retryAfter > Date.now();
+        const waitSec = isFiniteRetry ? Math.ceil((persibSync.retryAfter - Date.now()) / 1000) : 60;
         nextPersibText = `⚠️ *Jadwal dalam cooldown (${persibSync.failureCategory || 'Backoff'}). Retry otomatis dalam ${waitSec} detik.*`;
       } else if (persibSync && persibSync.syncStatus === 'PROVIDER_QUOTA_LOW') {
-        const waitSec = (persibSync.retryAfter && typeof persibSync.retryAfter === 'number' && persibSync.retryAfter > Date.now())
+        const waitSec = (persibSync.retryAfter && typeof persibSync.retryAfter === 'number' && Number.isFinite(persibSync.retryAfter) && persibSync.retryAfter > Date.now())
           ? Math.ceil((persibSync.retryAfter - Date.now()) / 1000)
           : null;
         const resetInfo = waitSec ? ` Retry otomatis dalam ${waitSec} detik.` : '';
@@ -241,10 +242,11 @@ module.exports = {
           : 'Data Cache Sebelumnya';
         nextCityText = `**${next.homeTeam?.name || 'Manchester City'}** vs **${next.awayTeam?.name || 'Lawan'}** (${badge})\n🏆 ${next.competition?.name || 'Kompetisi'}\n📅 ${next.formattedDateId || next.kickOffUtc} (${next.timeWib || ''})\n*(Data Terakhir Diketahui: ${syncTimeLabel})*`;
       } else if (citySync && citySync.syncStatus === 'IN_COOLDOWN') {
-        const waitSec = Math.max(1, Math.ceil(((citySync.retryAfter || Date.now()) - Date.now()) / 1000));
+        const isFiniteRetry = typeof citySync.retryAfter === 'number' && Number.isFinite(citySync.retryAfter) && citySync.retryAfter > Date.now();
+        const waitSec = isFiniteRetry ? Math.ceil((citySync.retryAfter - Date.now()) / 1000) : 60;
         nextCityText = `⚠️ *Jadwal dalam cooldown (${citySync.failureCategory || 'Backoff'}). Retry otomatis dalam ${waitSec} detik.*`;
       } else if (citySync && citySync.syncStatus === 'PROVIDER_QUOTA_LOW') {
-        const waitSec = (citySync.retryAfter && typeof citySync.retryAfter === 'number' && citySync.retryAfter > Date.now())
+        const waitSec = (citySync.retryAfter && typeof citySync.retryAfter === 'number' && Number.isFinite(citySync.retryAfter) && citySync.retryAfter > Date.now())
           ? Math.ceil((citySync.retryAfter - Date.now()) / 1000)
           : null;
         const resetInfo = waitSec ? ` Retry otomatis dalam ${waitSec} detik.` : '';
@@ -283,7 +285,9 @@ module.exports = {
       } else if (apiStatus.syncStatus === 'IN_COOLDOWN') {
         const cooldownEntries = Object.values(apiStatus.activeCooldowns || {});
         const first = cooldownEntries[0];
-        const waitSec = first ? Math.ceil((first.retryAfter - Date.now()) / 1000) : 0;
+        const waitSec = (first && typeof first.retryAfter === 'number' && Number.isFinite(first.retryAfter) && first.retryAfter > Date.now())
+          ? Math.ceil((first.retryAfter - Date.now()) / 1000)
+          : 0;
         syncDisplay = `🟡 Sedang Dalam Cooldown (${first?.category || 'Backoff'} - ${Math.max(1, waitSec)}s tersisa)`;
       } else if (apiStatus.syncStatus === 'PROVIDER_QUOTA_LOW') {
         syncDisplay = '🟡 Kuota Provider Menipis (Request Non-Prioritas Ditunda)';
@@ -298,7 +302,7 @@ module.exports = {
       if (schedulerStatus) {
         if (apiStatus.syncStatus === 'PROVIDER_QUOTA_LOW') {
           const retryAfter = apiStatus.retryAfter || (apiStatus.clubSync?.persib?.retryAfter) || (apiStatus.clubSync?.mancity?.retryAfter) || null;
-          const waitSec = (retryAfter && typeof retryAfter === 'number' && retryAfter > Date.now())
+          const waitSec = (retryAfter && typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter > Date.now())
             ? Math.ceil((retryAfter - Date.now()) / 1000)
             : null;
           const resetText = waitSec ? ` (Reset dalam ${waitSec}s)` : '';

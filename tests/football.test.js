@@ -2906,11 +2906,27 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       assert.equal(footballService.parseRetryAfter('invalid-header'), null);
       assert.equal(footballService.parseRetryAfter(''), null);
       assert.equal(footballService.parseRetryAfter(null), null);
+      assert.equal(footballService.parseRetryAfter(undefined), null);
+      assert.equal(footballService.parseRetryAfter('   '), null);
+
+      // Non-finite dan nilai invalid
+      assert.equal(footballService.parseRetryAfter('Infinity'), null, 'Infinity harus ditolak');
+      assert.equal(footballService.parseRetryAfter('-Infinity'), null, '-Infinity harus ditolak');
+      assert.equal(footballService.parseRetryAfter('1e309'), null, '1e309 (float overflow) harus ditolak');
+      assert.equal(footballService.parseRetryAfter('-1e309'), null, '-1e309 (float overflow) harus ditolak');
+      assert.equal(footballService.parseRetryAfter('1e308'), null, '1e308 (> max safe window) harus ditolak');
+      assert.equal(footballService.parseRetryAfter('-1e308'), null, '-1e308 harus ditolak');
+      assert.equal(footballService.parseRetryAfter('NaN'), null, 'NaN harus ditolak');
 
       // HTTP-date di masa depan (60 detik ke depan)
       const futureHttpDate = new Date(Date.now() + 60000).toUTCString();
       const parsedSeconds = footballService.parseRetryAfter(futureHttpDate);
       assert.ok(parsedSeconds >= 55 && parsedSeconds <= 65, `HTTP-date harus dikonversi ke detik (~60s), didapat: ${parsedSeconds}`);
+
+      // HTTP-date di masa depan yang terlalu jauh (> 7 hari / tahun 2099)
+      const distantHttpDate = new Date(Date.now() + 30 * 86400 * 1000).toUTCString();
+      assert.equal(footballService.parseRetryAfter(distantHttpDate), null, 'HTTP-date 30 hari ke depan harus ditolak');
+      assert.equal(footballService.parseRetryAfter('Fri, 31 Dec 2099 23:59:59 GMT'), null, 'HTTP-date tahun 2099 harus ditolak');
     });
 
     test('13v. Subcommand /football-setup status 100% read-only tanpa HTTP fetch atau mutasi log', async () => {
@@ -3924,6 +3940,443 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
         const statusCityInvalid = footballService.getFootballApiStatus();
         assert.equal(statusCityInvalid.retryAfter, null,
           `retryAfter harus null ketika Man City PROVIDER_QUOTA_LOW memiliki timestamp kedaluwarsa, non-number, atau null (${invalidVal})`);
+      }
+    });
+
+    test('14p. Pemrosesan cache klub yang dinonaktifkan: fixture Man City di cache diabaikan saat mancityEnabled: false, Persib tetap normal', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_disabled_cache';
+
+      const nowWib = footballService.getWibDateParts(new Date());
+      const todayDate = nowWib.isoDate;
+      const tomorrowDate = footballScheduler.getTomorrowDateWib(todayDate);
+
+      // Konfigurasi guild: persibEnabled: true, mancityEnabled: false
+      footballConfig.saveGuildFootballConfig(TEST_GUILD_ID, {
+        enabled: true,
+        channelId: mockTargetChannel.id,
+        reminderHourWib: 7,
+        persibEnabled: true,
+        mancityEnabled: false
+      });
+
+      // Fixture Man City di cache (upcoming yang seharusnya trigger reminder jika klub aktif)
+      const cachedCityUpcoming = {
+        id: 'city-cached-remind-1',
+        clubKey: 'mancity',
+        competition: { id: 'pl-1', name: 'Premier League', type: 'league' },
+        homeTeam: { name: 'Manchester City' },
+        awayTeam: { name: 'Arsenal' },
+        kickOffUtc: `${tomorrowDate}T15:00:00.000Z`,
+        venue: 'Etihad Stadium',
+        status: footballService.normalizeMatchStatus('NS')
+      };
+
+      // Fixture Man City di cache (laga FT yang seharusnya trigger report jika klub aktif)
+      const cachedCityFinished = {
+        id: 'city-cached-ft-1',
+        clubKey: 'mancity',
+        competition: { id: 'pl-1', name: 'Premier League', type: 'league' },
+        homeTeam: { name: 'Manchester City', clubKey: 'mancity' },
+        awayTeam: { name: 'Liverpool' },
+        kickOffUtc: '2026-11-04T12:00:00.000Z',
+        venue: 'Etihad Stadium',
+        status: footballService.normalizeMatchStatus('FT'),
+        score: { home: 3, away: 1 }
+      };
+
+      // Fixture Persib (aktif, laga hari ini yang trigger reminder)
+      const persibUpcoming = {
+        id: 'persib-active-today-1',
+        clubKey: 'persib',
+        competition: { id: 'liga-1', name: 'BRI Liga 1', type: 'league' },
+        homeTeam: { name: 'Persib Bandung' },
+        awayTeam: { name: 'Arema FC' },
+        kickOffUtc: `${todayDate}T12:00:00.000Z`,
+        venue: 'Stadion Gelora Bandung Lautan Api',
+        status: footballService.normalizeMatchStatus('NS')
+      };
+
+      // Simpan fixturesCache yang mencakup fixture Man City dan Persib lama
+      footballConfig.saveGuildFootballState(TEST_GUILD_ID, {
+        fixturesCache: [cachedCityUpcoming, cachedCityFinished],
+        remindersSent: {},
+        reportsSent: {}
+      });
+
+      // Mock client channel send untuk memantau pesan yang dikirim
+      const sentMessages = [];
+      const trackingChannel = {
+        ...mockTargetChannel,
+        send: async (payload) => {
+          sentMessages.push(payload);
+          return { id: `msg-${Date.now()}` };
+        }
+      };
+
+      const trackingGuild = {
+        ...mockGuild,
+        channels: {
+          cache: new Map([[mockTargetChannel.id, trackingChannel]])
+        }
+      };
+
+      const mockClient = {
+        guilds: {
+          cache: new Map([[TEST_GUILD_ID, trackingGuild]])
+        }
+      };
+
+      // Mock fetchClubFixtures: Persib mengembalikan persibUpcoming, Man City tidak boleh dipanggil
+      let cityFetchCalled = false;
+      const originalFetch = footballService.fetchClubFixtures;
+      footballService.fetchClubFixtures = async (cKey, opts) => {
+        if (cKey === 'mancity') {
+          cityFetchCalled = true;
+          return [cachedCityUpcoming];
+        }
+        return [persibUpcoming];
+      };
+
+      try {
+        await footballScheduler.checkFootballForGuild(mockClient, TEST_GUILD_ID, { allowMock: true });
+
+        // 1. Man City tidak boleh di-fetch karena mancityEnabled: false
+        assert.equal(cityFetchCalled, false, 'fetchClubFixtures untuk Man City TIDAK boleh dipanggil saat mancityEnabled: false');
+
+        // 2. Tidak ada pesan pengingat atau laporan untuk Man City
+        for (const msg of sentMessages) {
+          const embedTitle = msg.embeds?.[0]?.data?.title || '';
+          const embedDesc = msg.embeds?.[0]?.data?.description || '';
+          const embedFields = JSON.stringify(msg.embeds?.[0]?.data?.fields || []);
+          const fullContent = `${embedTitle} ${embedDesc} ${embedFields}`;
+
+          assert.ok(!fullContent.includes('Manchester City'),
+            'Pesan yang dikirim TIDAK boleh mengandung Manchester City karena klub dinonaktifkan');
+          assert.ok(!fullContent.includes('city-cached-remind-1'),
+            'Pengingat fixture Man City lama TIDAK boleh dikirim');
+          assert.ok(!fullContent.includes('city-cached-ft-1'),
+            'Laporan hasil pertandingan Man City lama TIDAK boleh dikirim');
+        }
+
+        // 3. Fixture Persib tetap diproses secara normal
+        const stateAfter = footballConfig.getGuildFootballState(TEST_GUILD_ID);
+        const hasCityInCache = (stateAfter.fixturesCache || []).some(f => f.clubKey === 'mancity');
+        assert.equal(hasCityInCache, false, 'fixturesCache TIDAK boleh menyimpan fixture dari klub yang dinonaktifkan');
+
+        const hasPersibInCache = (stateAfter.fixturesCache || []).some(f => f.clubKey === 'persib');
+        assert.ok(hasPersibInCache, 'fixturesCache HARUS tetap menyimpan fixture Persib yang aktif');
+
+        // 4. State reminder dan report tidak mencatat Man City
+        assert.equal(stateAfter.remindersSent?.['city-cached-remind-1'], undefined);
+        assert.equal(stateAfter.reportsSent?.['city-cached-ft-1'], undefined);
+
+        // 5. Bukti positif: Persib yang aktif benar-benar diproses dan pesannya terkirim
+        assert.ok(sentMessages.length > 0, 'Pesan pengingat Persib yang aktif HARUS terkirim ke channel');
+        const persibSentMessage = sentMessages.find(m => {
+          const title = m.embeds?.[0]?.data?.title || '';
+          const desc = m.embeds?.[0]?.data?.description || '';
+          return title.includes('Persib Bandung') || desc.includes('Persib Bandung');
+        });
+        assert.ok(persibSentMessage, 'Pesan embed untuk Persib Bandung HARUS benar-benar muncul');
+        assert.ok(stateAfter.remindersSent?.['persib-active-today-1'], 'Pengingat Persib HARUS tercatat di state remindersSent');
+      } finally {
+        footballService.fetchClubFixtures = originalFetch;
+      }
+    });
+
+    test('14q. Validasi Retry-After ketat: nilai non-finite (Infinity, -Infinity, 1e309, 1e308) tidak menghasilkan resetAt tak terbatas', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_strict_retry';
+
+      const invalidHeaders = [
+        'Infinity',
+        '-Infinity',
+        '1e309',
+        '-1e309',
+        '1e308',
+        '-1e308',
+        new Date(Date.now() + 30 * 86400 * 1000).toUTCString(), // HTTP-date 30 hari ke depan
+        'Fri, 31 Dec 2099 23:59:59 GMT',                         // HTTP-date tahun 2099
+        'NaN',
+        'undefined',
+        'invalid-retry-string'
+      ];
+
+      for (const invHeader of invalidHeaders) {
+        // Mock fetch yang mengembalikan HTTP 429 dengan header Retry-After invalid
+        const originalFetch = global.fetch;
+        global.fetch = async () => {
+          return {
+            status: 429,
+            ok: false,
+            headers: new Headers({
+              'retry-after': invHeader,
+              'content-type': 'application/json'
+            }),
+            json: async () => ({ message: 'Rate Limit Exceeded' })
+          };
+        };
+
+        try {
+          // Reset rate limit state sebelum pemanggilan
+          footballConfig.saveGlobalFootballState({
+            rateLimit: {
+              isRateLimited: false,
+              resetAt: null,
+              retryAfter: null,
+              provider: 'API-Football',
+              mode: 'normal'
+            }
+          });
+
+          // Panggil checkProviderHealth yang memicu request HTTP 429
+          const health = await footballService.checkProviderHealth({ forceRefresh: true });
+          assert.equal(health.connected, false);
+          assert.equal(health.status, 'Rate Limited');
+
+          // Periksa state rate limit setelah error 429
+          const rl = footballConfig.getRateLimitInfo();
+          assert.equal(rl.isRateLimited, true, 'isRateLimited harus aktif');
+          assert.ok(typeof rl.resetAt === 'number', 'resetAt harus bertipe number');
+          assert.ok(Number.isFinite(rl.resetAt), `resetAt TIDAK BOLEH Infinity, didapat: ${rl.resetAt}`);
+          assert.ok(rl.resetAt > Date.now(), 'resetAt harus di masa depan');
+          assert.ok(rl.resetAt <= Date.now() + 120000, `resetAt harus menggunakan fallback finite (~60s), didapat: ${rl.resetAt}`);
+
+          // Uji pemanggilan fetchClubFixtures yang mendapati 429 provider
+          const fixRes = await footballService.fetchClubFixtures('persib', { forceRefresh: true });
+          assert.equal(fixRes.success, false);
+          assert.equal(fixRes.unavailableReason, 'RATE_LIMITED');
+          assert.ok(Number.isFinite(fixRes.retryAfter), `fixRes.retryAfter harus angka terbatas, didapat: ${fixRes.retryAfter}`);
+          assert.ok(fixRes.retryAfter <= Date.now() + 120000);
+        } finally {
+          global.fetch = originalFetch;
+        }
+      }
+    });
+
+    test('14r. Akurasi timestamp ringkasan: latestSuccessfulSyncAt memilih timestamp sukses paling baru', () => {
+      // Skenario 1: Persib lama, Man City baru, connHealth sedang -> harus pilih Man City
+      footballConfig.saveGlobalFootballState({
+        clubSyncState: {
+          persib: {
+            clubKey: 'persib',
+            syncStatus: 'SUCCESS',
+            lastSuccessfulSyncAt: '2026-11-04T10:00:00.000Z' // paling lama
+          },
+          mancity: {
+            clubKey: 'mancity',
+            syncStatus: 'SUCCESS',
+            lastSuccessfulSyncAt: '2026-11-06T12:00:00.000Z' // paling baru
+          }
+        },
+        connectionHealth: {
+          status: 'connected',
+          lastSuccessfulSyncAt: '2026-11-05T08:00:00.000Z' // tengah
+        }
+      });
+
+      const status1 = footballService.getFootballApiStatus();
+      assert.equal(status1.lastSuccessfulSyncAt, '2026-11-06T12:00:00.000Z',
+        'latestSuccessfulSyncAt harus memilih timestamp Man City yang paling baru, BUKAN Persib yang lebih lama');
+
+      // Skenario 2: Connection health paling baru
+      footballConfig.saveGlobalFootballState({
+        clubSyncState: {
+          persib: {
+            clubKey: 'persib',
+            syncStatus: 'SUCCESS',
+            lastSuccessfulSyncAt: '2026-11-05T10:00:00.000Z'
+          },
+          mancity: {
+            clubKey: 'mancity',
+            syncStatus: 'SUCCESS',
+            lastSuccessfulSyncAt: '2026-11-06T08:00:00.000Z'
+          }
+        },
+        connectionHealth: {
+          status: 'connected',
+          lastSuccessfulSyncAt: '2026-11-06T15:30:00.000Z' // paling baru
+        }
+      });
+
+      const status2 = footballService.getFootballApiStatus();
+      assert.equal(status2.lastSuccessfulSyncAt, '2026-11-06T15:30:00.000Z',
+        'latestSuccessfulSyncAt harus memilih timestamp connectionHealth saat paling baru');
+
+      // Skenario 3: Hanya satu yang tersedia
+      footballConfig.saveGlobalFootballState({
+        clubSyncState: {
+          persib: {
+            clubKey: 'persib',
+            syncStatus: 'SUCCESS',
+            lastSuccessfulSyncAt: '2026-11-06T09:00:00.000Z'
+          },
+          mancity: {
+            clubKey: 'mancity',
+            syncStatus: 'FAILED',
+            lastSuccessfulSyncAt: null
+          }
+        },
+        connectionHealth: {
+          status: 'connected',
+          lastSuccessfulSyncAt: null
+        }
+      });
+
+      const status3 = footballService.getFootballApiStatus();
+      assert.equal(status3.lastSuccessfulSyncAt, '2026-11-06T09:00:00.000Z');
+
+      // Skenario 4: Seluruhnya null
+      footballConfig.saveGlobalFootballState({
+        clubSyncState: {
+          persib: {
+            clubKey: 'persib',
+            syncStatus: 'FAILED',
+            lastSuccessfulSyncAt: null
+          },
+          mancity: {
+            clubKey: 'mancity',
+            syncStatus: 'FAILED',
+            lastSuccessfulSyncAt: null
+          }
+        },
+        connectionHealth: {
+          status: 'disconnected',
+          lastSuccessfulSyncAt: null
+        }
+      });
+
+      const status4 = footballService.getFootballApiStatus();
+      assert.equal(status4.lastSuccessfulSyncAt, null, 'latestSuccessfulSyncAt harus null jika tidak ada data sukses');
+    });
+
+    test('14s. Active Match Watchlist: runSchedulerCycle() tidak polling watchlist klub yang tidak diaktifkan oleh satu pun guild aktif, polling tetap berjalan jika minimal 1 guild aktif, dan entri tidak dihapus', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_watchlist_polling';
+
+      const now = Date.now();
+      const cityWlFixture = {
+        fixtureId: 'city-wl-fx-99',
+        clubKey: 'mancity',
+        competition: { id: 'pl-1', name: 'Premier League' },
+        homeTeam: { name: 'Manchester City' },
+        awayTeam: { name: 'Arsenal' },
+        kickOffUtc: new Date(now - 15 * 60 * 1000).toISOString(), // 15 menit lalu (sedang live)
+        state: 'LIVE',
+        status: { short: '1H', isLive: true, isFinished: false },
+        nextPollAt: 0 // Siap di-poll sekarang
+      };
+
+      const persibWlFixture = {
+        fixtureId: 'persib-wl-fx-99',
+        clubKey: 'persib',
+        competition: { id: 'liga-1', name: 'BRI Liga 1' },
+        homeTeam: { name: 'Persib Bandung' },
+        awayTeam: { name: 'Arema FC' },
+        kickOffUtc: new Date(now - 15 * 60 * 1000).toISOString(),
+        state: 'LIVE',
+        status: { short: '1H', isLive: true, isFinished: false },
+        nextPollAt: 0
+      };
+
+      // Daftarkan kedua entri ke watchlist
+      footballConfig.registerWatchlistFixture({
+        id: cityWlFixture.fixtureId,
+        clubKey: cityWlFixture.clubKey,
+        competition: cityWlFixture.competition,
+        homeTeam: cityWlFixture.homeTeam,
+        awayTeam: cityWlFixture.awayTeam,
+        kickOffUtc: cityWlFixture.kickOffUtc,
+        status: cityWlFixture.status
+      }, { allowMock: true });
+
+      footballConfig.registerWatchlistFixture({
+        id: persibWlFixture.fixtureId,
+        clubKey: persibWlFixture.clubKey,
+        competition: persibWlFixture.competition,
+        homeTeam: persibWlFixture.homeTeam,
+        awayTeam: persibWlFixture.awayTeam,
+        kickOffUtc: persibWlFixture.kickOffUtc,
+        status: persibWlFixture.status
+      }, { allowMock: true });
+
+      footballConfig.updateWatchlistEntry(cityWlFixture.fixtureId, { state: 'LIVE', nextPollAt: 0 });
+      footballConfig.updateWatchlistEntry(persibWlFixture.fixtureId, { state: 'LIVE', nextPollAt: 0 });
+
+      const polledFixtures = [];
+      const originalFetchById = footballService.fetchFixtureById;
+      const originalFetchClub = footballService.fetchClubFixtures;
+
+      footballService.fetchFixtureById = async (id, clubKey) => {
+        polledFixtures.push({ id, clubKey });
+        return {
+          id,
+          clubKey,
+          status: { short: '2H', isLive: true, isFinished: false },
+          score: { home: 1, away: 0 },
+          success: true
+        };
+      };
+      footballService.fetchClubFixtures = async () => [];
+
+      const mockClient = {
+        guilds: {
+          cache: new Map([[TEST_GUILD_ID, mockGuild]])
+        }
+      };
+
+      try {
+        // SKENARIO 1: Guild aktif HANYA mengaktifkan Persib (mancityEnabled: false)
+        // Tidak ada satu pun guild yang mengaktifkan Man City
+        footballConfig.saveGuildFootballConfig(TEST_GUILD_ID, {
+          enabled: true,
+          channelId: mockTargetChannel.id,
+          persibEnabled: true,
+          mancityEnabled: false
+        });
+
+        polledFixtures.length = 0;
+        await footballScheduler.runSchedulerCycle(mockClient);
+
+        // Pastikan Persib di-poll, tetapi Man City TIDAK di-poll
+        const polledCity1 = polledFixtures.find(p => p.id === 'city-wl-fx-99');
+        const polledPersib1 = polledFixtures.find(p => p.id === 'persib-wl-fx-99');
+        assert.equal(polledCity1, undefined, 'Watchlist Man City TIDAK BOLEH di-poll jika tidak diaktifkan oleh satu pun guild');
+        assert.ok(polledPersib1, 'Watchlist Persib HARUS tetap di-poll karena diaktifkan oleh minimal satu guild');
+
+        // Pastikan entri watchlist Man City TIDAK dihapus dari storage
+        const wlAfter1 = footballConfig.getWatchlist();
+        assert.ok(wlAfter1['city-wl-fx-99'], 'Entri watchlist Man City TIDAK BOLEH dihapus hanya karena klub dinonaktifkan');
+        assert.ok(wlAfter1['persib-wl-fx-99'], 'Entri watchlist Persib tetap tersimpan');
+
+        // SKENARIO 2: Tambahkan guild kedua yang mengaktifkan Man City (mancityEnabled: true)
+        const GUILD_2_ID = 'guild-test-city-active';
+        footballConfig.saveGuildFootballConfig(GUILD_2_ID, {
+          enabled: true,
+          channelId: 'channel-test-2',
+          persibEnabled: false,
+          mancityEnabled: true
+        });
+
+        // Reset nextPollAt agar siap di-poll
+        footballConfig.updateWatchlistEntry('city-wl-fx-99', { nextPollAt: 0 });
+        footballConfig.updateWatchlistEntry('persib-wl-fx-99', { nextPollAt: 0 });
+
+        polledFixtures.length = 0;
+        await footballScheduler.runSchedulerCycle(mockClient);
+
+        // Sekarang minimal ada 1 guild yang mengaktifkan Man City dan 1 guild yang mengaktifkan Persib
+        const polledCity2 = polledFixtures.find(p => p.id === 'city-wl-fx-99');
+        const polledPersib2 = polledFixtures.find(p => p.id === 'persib-wl-fx-99');
+        assert.ok(polledCity2, 'Watchlist Man City HARUS di-poll saat ada minimal satu guild yang mengaktifkannya');
+        assert.ok(polledPersib2, 'Watchlist Persib HARUS tetap di-poll saat ada minimal satu guild yang mengaktifkannya');
+
+        // Bersihkan config guild kedua
+        footballConfig.saveGuildFootballConfig(GUILD_2_ID, { enabled: false });
+      } finally {
+        footballService.fetchFixtureById = originalFetchById;
+        footballService.fetchClubFixtures = originalFetchClub;
       }
     });
   });

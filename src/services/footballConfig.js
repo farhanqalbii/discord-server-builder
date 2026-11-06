@@ -22,6 +22,7 @@ const ROLLING_WINDOW_MS = 24 * 60 * 60 * 1000; // 24 jam
 const FAILURE_RETENTION_MS = 2 * 60 * 60 * 1000; // 2 jam retensi riwayat kegagalan untuk backoff bertingkat
 const MAX_HEALTH_CHECK_LOGS = 100;
 const MAX_FAILURE_COOLDOWNS = 50;
+const MAX_RETRY_AFTER_SEC = 7 * 24 * 60 * 60; // Maksimum 7 hari (604.800 detik)
 const CACHE_VERSION = 'v2';
 
 const DEFAULT_CONFIG = {
@@ -636,8 +637,20 @@ function setFailureCooldown(key, data) {
   const prevRecord = getFailureRecord(key);
   const consecutiveFailures = (prevRecord?.consecutiveFailures || 0) + 1;
 
+  const sanitizedData = { ...data };
+  if (sanitizedData.retryAfter !== undefined && sanitizedData.retryAfter !== null) {
+    if (typeof sanitizedData.retryAfter !== 'number' || !Number.isFinite(sanitizedData.retryAfter) || sanitizedData.retryAfter <= 0 || sanitizedData.retryAfter > now + (MAX_RETRY_AFTER_SEC * 1000)) {
+      sanitizedData.retryAfter = now + (5 * 60 * 1000);
+    }
+  }
+  if (sanitizedData.cooldownMs !== undefined && sanitizedData.cooldownMs !== null) {
+    if (typeof sanitizedData.cooldownMs !== 'number' || !Number.isFinite(sanitizedData.cooldownMs) || sanitizedData.cooldownMs <= 0 || sanitizedData.cooldownMs > (MAX_RETRY_AFTER_SEC * 1000)) {
+      sanitizedData.cooldownMs = 5 * 60 * 1000;
+    }
+  }
+
   cooldowns[key] = {
-    ...data,
+    ...sanitizedData,
     key,
     consecutiveFailures,
     firstFailedAt: prevRecord?.firstFailedAt || now,
@@ -739,6 +752,12 @@ function updateClubSyncState(clubKey, updates = {}) {
     lastAttemptAt: updates.lastAttemptAt || new Date().toISOString()
   };
 
+  if (updatedClub.retryAfter !== undefined && updatedClub.retryAfter !== null) {
+    if (typeof updatedClub.retryAfter !== 'number' || !Number.isFinite(updatedClub.retryAfter) || updatedClub.retryAfter <= 0 || updatedClub.retryAfter > Date.now() + (MAX_RETRY_AFTER_SEC * 1000)) {
+      updatedClub.retryAfter = null;
+    }
+  }
+
   const syncStateMap = {
     ...(global.clubSyncState || DEFAULT_GLOBAL_STATE.clubSyncState),
     [cKey]: updatedClub
@@ -823,6 +842,17 @@ function updateRateLimitInfo(info = {}) {
     // Pertahankan mode dan requestsRemaining yang sudah ada, jangan reset ke 'normal'
     merged.mode = current.mode || 'normal';
     merged.requestsRemaining = (current.requestsRemaining !== undefined) ? current.requestsRemaining : null;
+  }
+
+  if (merged.resetAt !== undefined && merged.resetAt !== null) {
+    if (typeof merged.resetAt !== 'number' || !Number.isFinite(merged.resetAt) || merged.resetAt <= 0 || merged.resetAt > Date.now() + (MAX_RETRY_AFTER_SEC * 1000)) {
+      merged.resetAt = null;
+    }
+  }
+  if (merged.retryAfter !== undefined && merged.retryAfter !== null) {
+    if (typeof merged.retryAfter !== 'number' || !Number.isFinite(merged.retryAfter) || merged.retryAfter <= 0 || merged.retryAfter > MAX_RETRY_AFTER_SEC) {
+      merged.retryAfter = null;
+    }
   }
 
   saveGlobalFootballState({ rateLimit: merged });
