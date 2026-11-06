@@ -551,11 +551,18 @@ function getFootballApiStatus() {
 
     const latestSuccessfulSyncAt = persibSync.lastSuccessfulSyncAt || citySync.lastSuccessfulSyncAt || connHealth.lastSuccessfulSyncAt;
 
-    const retryAfter = (persibSync.retryAfter && persibSync.retryAfter > Date.now())
+    const isFutureTimestamp = (value) =>
+      typeof value === 'number' &&
+      Number.isFinite(value) &&
+      value > Date.now();
+
+    const isQuotaLow = typeof rateLimit.requestsRemaining === 'number' && rateLimit.requestsRemaining <= 3;
+
+    const retryAfter = (persibSync.syncStatus === 'PROVIDER_QUOTA_LOW' && isFutureTimestamp(persibSync.retryAfter))
       ? persibSync.retryAfter
-      : (citySync.retryAfter && citySync.retryAfter > Date.now())
+      : (citySync.syncStatus === 'PROVIDER_QUOTA_LOW' && isFutureTimestamp(citySync.retryAfter))
         ? citySync.retryAfter
-        : (rateLimit.resetAt && rateLimit.resetAt > Date.now())
+        : (isQuotaLow && isFutureTimestamp(rateLimit.resetAt))
           ? rateLimit.resetAt
           : null;
 

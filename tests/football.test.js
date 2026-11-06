@@ -3720,5 +3720,211 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
         global.fetch = originalFetch;
       }
     });
+
+    test('14o. Isolasi retryAfter global: Persib BUDGET_EXHAUSTED & City PROVIDER_QUOTA_LOW (dan sebaliknya) tidak membocorkan reset budget', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_key_retry_isolation';
+
+      const budgetResetPersib = Date.now() + 3600000; // 1 jam ke depan (budget reguler)
+      const quotaResetCity = Date.now() + 45000;      // 45 detik ke depan (provider quota)
+
+      // Skenario 1: Persib BUDGET_EXHAUSTED, Man City PROVIDER_QUOTA_LOW
+      footballConfig.saveGlobalFootballState({
+        rateLimit: {
+          isRateLimited: false,
+          requestsRemaining: 2,
+          requestsLimit: 100,
+          resetAt: null,
+          provider: 'API-Football',
+          mode: 'paused'
+        },
+        clubSyncState: {
+          persib: {
+            clubKey: 'persib',
+            syncStatus: 'BUDGET_EXHAUSTED',
+            syncStatusLabel: 'Budget Reguler 24 Jam Tercapai (60/60)',
+            retryAfter: budgetResetPersib,
+            lastAttemptAt: new Date().toISOString()
+          },
+          mancity: {
+            clubKey: 'mancity',
+            syncStatus: 'PROVIDER_QUOTA_LOW',
+            syncStatusLabel: 'Kuota Provider Menipis (2 tersisa). Request Non-Prioritas Ditunda.',
+            failureCategory: 'PROVIDER_QUOTA_LOW',
+            retryAfter: quotaResetCity,
+            lastAttemptAt: new Date().toISOString()
+          }
+        }
+      });
+
+      const status1 = footballService.getFootballApiStatus();
+      assert.equal(status1.syncStatus, 'PROVIDER_QUOTA_LOW', 'syncStatus harus PROVIDER_QUOTA_LOW');
+      assert.equal(status1.retryAfter, quotaResetCity,
+        'retryAfter global HARUS mengambil retryAfter milik Man City (PROVIDER_QUOTA_LOW), BUKAN Persib (BUDGET_EXHAUSTED)');
+      assert.notEqual(status1.retryAfter, budgetResetPersib,
+        'retryAfter global TIDAK BOLEH membocorkan waktu reset budget Persib');
+
+      // Skenario 2: Persib PROVIDER_QUOTA_LOW, Man City BUDGET_EXHAUSTED
+      const quotaResetPersib = Date.now() + 30000;   // 30 detik ke depan
+      const budgetResetCity = Date.now() + 7200000;  // 2 jam ke depan
+
+      footballConfig.saveGlobalFootballState({
+        rateLimit: {
+          isRateLimited: false,
+          requestsRemaining: 1,
+          requestsLimit: 100,
+          resetAt: null,
+          provider: 'API-Football',
+          mode: 'paused'
+        },
+        clubSyncState: {
+          persib: {
+            clubKey: 'persib',
+            syncStatus: 'PROVIDER_QUOTA_LOW',
+            syncStatusLabel: 'Kuota Provider Menipis (1 tersisa). Request Non-Prioritas Ditunda.',
+            failureCategory: 'PROVIDER_QUOTA_LOW',
+            retryAfter: quotaResetPersib,
+            lastAttemptAt: new Date().toISOString()
+          },
+          mancity: {
+            clubKey: 'mancity',
+            syncStatus: 'BUDGET_EXHAUSTED',
+            syncStatusLabel: 'Budget Reguler 24 Jam Tercapai (60/60)',
+            retryAfter: budgetResetCity,
+            lastAttemptAt: new Date().toISOString()
+          }
+        }
+      });
+
+      const status2 = footballService.getFootballApiStatus();
+      assert.equal(status2.syncStatus, 'PROVIDER_QUOTA_LOW', 'syncStatus harus PROVIDER_QUOTA_LOW');
+      assert.equal(status2.retryAfter, quotaResetPersib,
+        'retryAfter global HARUS mengambil retryAfter milik Persib (PROVIDER_QUOTA_LOW), BUKAN Man City (BUDGET_EXHAUSTED)');
+      assert.notEqual(status2.retryAfter, budgetResetCity,
+        'retryAfter global TIDAK BOLEH membocorkan waktu reset budget Man City');
+
+      // Skenario 3: Kedua klub BUDGET_EXHAUSTED (tidak ada PROVIDER_QUOTA_LOW)
+      footballConfig.saveGlobalFootballState({
+        rateLimit: {
+          isRateLimited: false,
+          requestsRemaining: 50,
+          requestsLimit: 100,
+          resetAt: null,
+          provider: 'API-Football',
+          mode: 'normal'
+        },
+        clubSyncState: {
+          persib: {
+            clubKey: 'persib',
+            syncStatus: 'BUDGET_EXHAUSTED',
+            retryAfter: budgetResetPersib
+          },
+          mancity: {
+            clubKey: 'mancity',
+            syncStatus: 'BUDGET_EXHAUSTED',
+            retryAfter: budgetResetCity
+          }
+        }
+      });
+
+      const status3 = footballService.getFootballApiStatus();
+      assert.equal(status3.syncStatus, 'BUDGET_EXHAUSTED');
+      assert.equal(status3.retryAfter, null,
+        'retryAfter kuota provider harus null saat kedua klub BUDGET_EXHAUSTED');
+
+      // Skenario 4: Provider quota low fallback ke rateLimit.resetAt saat club retryAfter bernilai null
+      const providerResetFallback = Date.now() + 50000;
+      footballConfig.saveGlobalFootballState({
+        rateLimit: {
+          isRateLimited: false,
+          requestsRemaining: 2,
+          requestsLimit: 100,
+          resetAt: providerResetFallback,
+          provider: 'API-Football',
+          mode: 'paused'
+        },
+        clubSyncState: {
+          persib: {
+            clubKey: 'persib',
+            syncStatus: 'PROVIDER_QUOTA_LOW',
+            retryAfter: null
+          },
+          mancity: {
+            clubKey: 'mancity',
+            syncStatus: 'BUDGET_EXHAUSTED',
+            retryAfter: budgetResetCity
+          }
+        }
+      });
+
+      const status4 = footballService.getFootballApiStatus();
+      assert.equal(status4.retryAfter, providerResetFallback,
+        'retryAfter global harus menggunakan rateLimit.resetAt sebagai fallback saat club retryAfter null');
+
+      // Skenario 5: Validasi nilai tidak valid: timestamp numerik kedaluwarsa, string timestamp, dan null ditolak
+      const invalidTimestamps = [
+        Date.now() - 1000,          // numerik masa lalu (expired)
+        String(Date.now() + 60000), // string timestamp
+        null                        // null
+      ];
+
+      for (const invalidVal of invalidTimestamps) {
+        // 5a. Persib PROVIDER_QUOTA_LOW dengan retryAfter invalid & Man City BUDGET_EXHAUSTED
+        footballConfig.saveGlobalFootballState({
+          rateLimit: {
+            isRateLimited: false,
+            requestsRemaining: 2,
+            requestsLimit: 100,
+            resetAt: invalidVal,
+            provider: 'API-Football',
+            mode: 'paused'
+          },
+          clubSyncState: {
+            persib: {
+              clubKey: 'persib',
+              syncStatus: 'PROVIDER_QUOTA_LOW',
+              retryAfter: invalidVal
+            },
+            mancity: {
+              clubKey: 'mancity',
+              syncStatus: 'BUDGET_EXHAUSTED',
+              retryAfter: budgetResetCity
+            }
+          }
+        });
+
+        const statusPersibInvalid = footballService.getFootballApiStatus();
+        assert.equal(statusPersibInvalid.retryAfter, null,
+          `retryAfter harus null ketika Persib PROVIDER_QUOTA_LOW memiliki timestamp kedaluwarsa, non-number, atau null (${invalidVal})`);
+
+        // 5b. Persib BUDGET_EXHAUSTED & Man City PROVIDER_QUOTA_LOW dengan citySync.retryAfter invalid
+        footballConfig.saveGlobalFootballState({
+          rateLimit: {
+            isRateLimited: false,
+            requestsRemaining: 2,
+            requestsLimit: 100,
+            resetAt: invalidVal,
+            provider: 'API-Football',
+            mode: 'paused'
+          },
+          clubSyncState: {
+            persib: {
+              clubKey: 'persib',
+              syncStatus: 'BUDGET_EXHAUSTED',
+              retryAfter: budgetResetPersib
+            },
+            mancity: {
+              clubKey: 'mancity',
+              syncStatus: 'PROVIDER_QUOTA_LOW',
+              retryAfter: invalidVal
+            }
+          }
+        });
+
+        const statusCityInvalid = footballService.getFootballApiStatus();
+        assert.equal(statusCityInvalid.retryAfter, null,
+          `retryAfter harus null ketika Man City PROVIDER_QUOTA_LOW memiliki timestamp kedaluwarsa, non-number, atau null (${invalidVal})`);
+      }
+    });
   });
 });
