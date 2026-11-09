@@ -1229,7 +1229,7 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
         headers: new Map(),
         json: async () => ({
           get: 'fixtures',
-          parameters: { team: '2378', next: '10' },
+          parameters: { team: '2445', next: '10' },
           errors: { token: 'Error/Unauthorized' },
           results: 0,
           response: []
@@ -1281,7 +1281,7 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
         headers: new Map(),
         json: async () => ({
           get: 'fixtures',
-          parameters: { team: '2378', next: '10' },
+          parameters: { team: '2445', next: '10' },
           errors: { plan: 'This endpoint is not available for your subscription' },
           results: 0,
           response: []
@@ -1325,7 +1325,7 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
         headers: new Map(),
         json: async () => ({
           get: 'fixtures',
-          parameters: { team: '2378', next: '10' },
+          parameters: { team: '2445', next: '10' },
           errors: [],
           results: 0,
           response: []
@@ -1559,7 +1559,7 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
         league: { id: 17, name: 'AFC Champions League Two', season: 2026, round: 'Group Stage' },
         teams: {
           home: { id: 1122, name: 'Melbourne Victory' },
-          away: { id: 2378, name: 'Persib Bandung' }
+          away: { id: 2445, name: 'Persib Bandung' }
         },
         goals: { home: 1, away: 1 },
         score: {}
@@ -1572,7 +1572,7 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
         assert.ok(url.includes('to='), 'Request harus menyertakan parameter to=');
         assert.ok(url.includes('timezone=Asia/Jakarta') || url.includes('timezone=Asia%2FJakarta'), 'Request harus menyertakan timezone=Asia/Jakarta');
 
-        if (url.includes('team=2378')) {
+        if (url.includes('team=2445')) {
           return {
             ok: true,
             status: 200,
@@ -1744,7 +1744,7 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       assert.ok(!capturedUrl.includes('next='), 'URL TIDAK boleh menyertakan parameter next');
       assert.ok(capturedUrl.includes('from='), 'URL harus menyertakan parameter from');
       assert.ok(capturedUrl.includes('to='), 'URL harus menyertakan parameter to');
-      assert.ok(capturedUrl.includes('team=2378'), 'URL harus menyertakan ID Persib Bandung (2378)');
+      assert.ok(capturedUrl.includes('team=2445'), 'URL harus menyertakan ID Persib Bandung (2445)');
       assert.ok(capturedUrl.includes('timezone=Asia/Jakarta') || capturedUrl.includes('timezone=Asia%2FJakarta'), 'URL harus menyertakan timezone Asia/Jakarta');
     });
 
@@ -1754,7 +1754,7 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
 
       const queriedTeams = [];
       global.fetch = async (url) => {
-        if (url.includes('team=2378')) queriedTeams.push('persib');
+        if (url.includes('team=2445')) queriedTeams.push('persib');
         if (url.includes('team=50')) queriedTeams.push('mancity');
         return {
           ok: true,
@@ -1767,7 +1767,7 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       await footballService.fetchClubFixtures('persib');
       await footballService.fetchClubFixtures('mancity');
 
-      assert.deepEqual(queriedTeams, ['persib', 'mancity'], 'Persib (2378) dan Man City (50) harus dicari secara terpisah');
+      assert.deepEqual(queriedTeams, ['persib', 'mancity'], 'Persib (2445) dan Man City (50) harus dicari secara terpisah');
     });
 
     test('11c. Pertandingan lintas kompetisi (Liga 1, ACL Two, EPL, UCL) tetap terdeteksi', async () => {
@@ -2868,7 +2868,7 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
               response: [{
                 fixture: { id: 991, date: '2026-11-05T12:00:00.000Z', status: { short: 'FT' } },
                 league: { id: 800, name: 'BRI Liga 1' },
-                teams: { home: { id: 2378, name: 'Persib Bandung' }, away: { id: 2380, name: 'Arema FC' } },
+                teams: { home: { id: 2445, name: 'Persib Bandung' }, away: { id: 10134, name: 'Persija Jakarta' } },
                 goals: { home: 3, away: 1 },
                 score: { fulltime: { home: 3, away: 1 } }
               }]
@@ -4420,7 +4420,7 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       assert.equal(requestedUrls.length, 1);
       const persibUrl = requestedUrls[0];
       assert.ok(persibUrl.includes('season=2026'), 'URL fixture Persib wajib menyertakan season=2026');
-      assert.ok(persibUrl.includes('team=2378'), 'URL fixture Persib wajib menyertakan team=2378');
+      assert.ok(persibUrl.includes('team=2445'), 'URL fixture Persib wajib menyertakan team=2445');
       assert.ok(persibUrl.includes('from=2026-11-09'), 'URL fixture Persib wajib menyertakan from=2026-11-09');
       assert.ok(persibUrl.includes('to=2026-12-09'), 'URL fixture Persib wajib menyertakan to=2026-12-09');
       assert.ok(persibUrl.includes('timezone=Asia/Jakarta'), 'URL fixture Persib menyertakan timezone Asia/Jakarta');
@@ -4483,7 +4483,7 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       const liga1Item = {
         fixture: { id: 9002, date: '2024-09-23T12:00:00.000Z', status: { short: 'FT' }, venue: { name: 'GBLA' } },
         league: { id: 800, name: 'BRI Liga 1', season: 2024, round: 'Regular Season - 6' },
-        teams: { home: { id: 2378, name: 'Persib Bandung' }, away: { id: 2380, name: 'Persija Jakarta' } },
+        teams: { home: { id: 2445, name: 'Persib Bandung' }, away: { id: 10134, name: 'Persija Jakarta' } },
         goals: { home: 2, away: 0 },
         score: { fulltime: { home: 2, away: 0 } }
       };
@@ -4505,7 +4505,7 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       const noSeasonItem = {
         fixture: { id: 9004, date: '2025-04-10T15:00:00.000Z', status: { short: 'FT' } },
         league: { id: 800, name: 'Piala Indonesia' },
-        teams: { home: { id: 2378, name: 'Persib Bandung' }, away: { id: 2381, name: 'Arema FC' } },
+        teams: { home: { id: 2445, name: 'Persib Bandung' }, away: { id: 2448, name: 'Arema FC' } },
         goals: { home: 1, away: 0 },
         score: {}
       };
@@ -4526,7 +4526,7 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
           headers: new Map(),
           json: async () => ({
             get: 'fixtures',
-            parameters: { team: '2378' },
+            parameters: { team: '2445' },
             errors: { season: 'The Season field is required.' },
             results: 0,
             response: []
@@ -4689,6 +4689,90 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       assert.ok(persibField.name.includes('Musim 2026'), 'Field Persib menampilkan info musim 2026');
       assert.ok(cityField.name.includes('Musim 2026'), 'Field Man City menampilkan info musim 2026');
       assert.ok(cityField.value.includes('Parameter / Konfigurasi Musim Tidak Valid'), 'Status Man City mendeteksi INVALID_PARAMETERS');
+    });
+  });
+
+  describe('16. Club Identity & Official Logo Integrity', () => {
+    test('16a. Identitas dan logo resmi Persib Bandung tidak menggunakan ID atau logo Albion FC', () => {
+      const persib = footballService.CLUBS.PERSIB;
+      assert.equal(persib.apiFootballId, 2445, 'API-Football ID Persib harus 2445 (bukan 2378 yang merupakan Albion FC Uruguay)');
+      assert.notEqual(persib.apiFootballId, 2378, 'API-Football ID Persib TIDAK boleh 2378');
+      assert.equal(persib.theSportsDbId, 139356, 'TheSportsDB ID Persib harus 139356');
+      assert.equal(persib.logoUrl, 'https://media.api-sports.io/football/teams/2445.png', 'Logo Persib harus mengarah ke 2445.png');
+      assert.ok(!persib.logoUrl.includes('2378'), 'Logo Persib tidak boleh menyertakan ID 2378 (Albion)');
+    });
+
+    test('16b. Identitas dan logo resmi Manchester City tetap akurat', () => {
+      const mancity = footballService.CLUBS.MANCITY;
+      assert.equal(mancity.apiFootballId, 50, 'API-Football ID Manchester City harus 50');
+      assert.equal(mancity.theSportsDbId, 133613, 'TheSportsDB ID Manchester City harus 133613');
+      assert.equal(mancity.logoUrl, 'https://media.api-sports.io/football/teams/50.png', 'Logo Man City harus mengarah ke 50.png');
+    });
+
+    test('16c. Mock fixtures menggunakan logo resmi Persib Bandung (2445) dan Persija Jakarta (10134)', () => {
+      const fixtures = footballService.getMockFixtures('persib');
+      const persibVsPersija = fixtures.find(f => f.awayTeam?.name === 'Persija Jakarta');
+      assert.ok(persibVsPersija, 'Fixture Persib vs Persija harus ada');
+      assert.equal(persibVsPersija.homeTeam.logo, 'https://media.api-sports.io/football/teams/2445.png', 'Home team Persib harus berlogo 2445.png');
+      assert.equal(persibVsPersija.awayTeam.logo, 'https://media.api-sports.io/football/teams/10134.png', 'Away team Persija harus berlogo 10134.png (bukan 2380)');
+    });
+
+    test('16d. Embed laporan hasil (Match Report) Persib menggunakan thumbnail logo resmi Persib, bukan Albion', () => {
+      const sampleFixture = {
+        id: 'test-report-logo-check',
+        clubKey: 'persib',
+        competition: { name: 'BRI Liga 1 Indonesia', type: 'league' },
+        homeTeam: { name: 'Persib Bandung', logo: footballService.CLUBS.PERSIB.logoUrl },
+        awayTeam: { name: 'Persija Jakarta', logo: 'https://media.api-sports.io/football/teams/10134.png' },
+        score: { home: 3, away: 1 },
+        status: { label: 'Full Time' }
+      };
+
+      const embed = footballFormatter.buildMatchReportEmbed(sampleFixture, 'persib', null, { isTest: true });
+      const embedData = embed.data || {};
+
+      assert.equal(embedData.thumbnail?.url, 'https://media.api-sports.io/football/teams/2445.png', 'Thumbnail Match Report Persib harus 2445.png');
+      assert.notEqual(embedData.thumbnail?.url, 'https://media.api-sports.io/football/teams/2378.png', 'Thumbnail TIDAK boleh mengarah ke 2378.png (Albion)');
+    });
+
+    test('16e. Embed laporan hasil (Match Report) Manchester City menggunakan thumbnail logo resmi Man City', () => {
+      const sampleFixture = {
+        id: 'test-mancity-logo-check',
+        clubKey: 'mancity',
+        competition: { name: 'Premier League', type: 'league' },
+        homeTeam: { name: 'Manchester City', logo: footballService.CLUBS.MANCITY.logoUrl },
+        awayTeam: { name: 'Liverpool', logo: 'https://media.api-sports.io/football/teams/40.png' },
+        score: { home: 1, away: 0 },
+        status: { label: 'Full Time' }
+      };
+
+      const embed = footballFormatter.buildMatchReportEmbed(sampleFixture, 'mancity', null, { isTest: true });
+      const embedData = embed.data || {};
+
+      assert.equal(embedData.thumbnail?.url, 'https://media.api-sports.io/football/teams/50.png', 'Thumbnail Match Report Man City harus 50.png');
+    });
+
+    test('16f. Embed pengingat (Match Reminder) Persib dan Man City menggunakan logo klub yang tepat', () => {
+      const persibFixture = {
+        clubKey: 'persib',
+        competition: { name: 'BRI Liga 1 Indonesia' },
+        homeTeam: { name: 'Persib Bandung' },
+        awayTeam: { name: 'Arema FC' },
+        status: { isUpcoming: true }
+      };
+      const cityFixture = {
+        clubKey: 'mancity',
+        competition: { name: 'Premier League' },
+        homeTeam: { name: 'Manchester City' },
+        awayTeam: { name: 'Chelsea' },
+        status: { isUpcoming: true }
+      };
+
+      const persibReminder = footballFormatter.buildMatchReminderEmbed([persibFixture]);
+      const cityReminder = footballFormatter.buildMatchReminderEmbed([cityFixture]);
+
+      assert.equal(persibReminder.data.thumbnail?.url, 'https://media.api-sports.io/football/teams/2445.png', 'Thumbnail reminder Persib harus 2445.png');
+      assert.equal(cityReminder.data.thumbnail?.url, 'https://media.api-sports.io/football/teams/50.png', 'Thumbnail reminder Man City harus 50.png');
     });
   });
 });

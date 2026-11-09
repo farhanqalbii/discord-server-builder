@@ -184,10 +184,10 @@ const CLUBS = {
     name: 'Persib Bandung',
     shortName: 'Persib',
     aliases: ['persib', 'persib bandung', 'maung bandung', 'pangeran biru'],
-    apiFootballId: 2378,
-    theSportsDbId: 135764,
+    apiFootballId: 2445,
+    theSportsDbId: 139356,
     color: 0x005BAC, // Biru Persib
-    logoUrl: 'https://media.api-sports.io/football/teams/2378.png',
+    logoUrl: 'https://media.api-sports.io/football/teams/2445.png',
     venue: 'Stadion Gelora Bandung Lautan Api',
     defaultLeagueName: 'BRI Liga 1 Indonesia',
     seasonCalendarType: 'cross-year'
@@ -1219,7 +1219,7 @@ function getMockFixtures(clubKey) {
           season: 2026
         },
         homeTeam: { name: 'Persib Bandung', logo: c.logoUrl, clubKey: 'persib' },
-        awayTeam: { name: 'Persija Jakarta', logo: 'https://media.api-sports.io/football/teams/2380.png' },
+        awayTeam: { name: 'Persija Jakarta', logo: 'https://media.api-sports.io/football/teams/10134.png' },
         kickOffUtc: new Date(now.getTime() + 10 * 3600 * 1000).toISOString(),
         venue: 'Stadion Gelora Bandung Lautan Api',
         status: normalizeMatchStatus('NS'),
