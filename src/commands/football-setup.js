@@ -113,6 +113,40 @@ function buildFootballChannelOverwrites(guild, me) {
   return overwrites;
 }
 
+/**
+ * Format timestamp ketersediaan budget reguler ke format lengkap dan Discord relative timestamp
+ * Contoh: "10 November 2026, 11:35 WIB (<t:1794285358:R>)"
+ * @param {number|null|undefined} timestampMs - Epoch timestamp dalam milidetik
+ * @returns {string}
+ */
+function formatBudgetAvailableTime(timestampMs) {
+  if (typeof timestampMs !== 'number' || !Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return 'Menunggu rolling 24h';
+  }
+  const now = Date.now();
+  if (timestampMs <= now) {
+    return 'Menunggu evaluasi scheduler';
+  }
+  const d = new Date(timestampMs);
+  if (isNaN(d.getTime())) {
+    return 'Menunggu rolling 24h';
+  }
+  const dateStr = d.toLocaleDateString('id-ID', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'Asia/Jakarta'
+  });
+  const timeStr = d.toLocaleTimeString('id-ID', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'Asia/Jakarta'
+  }).replace('.', ':');
+  const unixSeconds = Math.floor(timestampMs / 1000);
+  return `${dateStr}, ${timeStr} WIB (<t:${unixSeconds}:R>)`;
+}
+
 module.exports = {
   accessLevel: AccessLevel.ADMIN,
   category: CommandCategory.SERVER_INFO,
@@ -314,10 +348,10 @@ module.exports = {
           const resetText = waitSec ? ` (Reset dalam ${waitSec}s)` : '';
           schedulerDisplay = `🟡 Berjalan — Discovery Terjeda (Kuota Provider Menipis)${resetText}`;
         } else if (apiStatus.regularBudgetCount >= 60) {
-          const availText = apiStatus.nextRegularBudgetAvailableAt
-            ? new Date(apiStatus.nextRegularBudgetAvailableAt).toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB'
-            : 'Menunggu rolling 24h';
-          schedulerDisplay = `🟡 Berjalan — Discovery Terjeda Budget (Tersedia lagi: ${availText})`;
+          const availFormatted = formatBudgetAvailableTime(apiStatus.nextRegularBudgetAvailableAt);
+          const isFuture = typeof apiStatus.nextRegularBudgetAvailableAt === 'number' && apiStatus.nextRegularBudgetAvailableAt > Date.now();
+          const availInfo = isFuture ? ` (Tersedia lagi: ${availFormatted})` : ` (${availFormatted})`;
+          schedulerDisplay = `🟡 Berjalan — Discovery Terjeda Budget${availInfo}`;
         } else if (apiStatus.syncStatus === 'IN_COOLDOWN') {
           schedulerDisplay = `🟡 Berjalan — Discovery Terjeda Backoff Cooldown`;
         } else if (apiStatus.syncStatus === 'INVALID_PARAMETERS') {
@@ -332,8 +366,10 @@ module.exports = {
         ? `${apiStatus.requestsRemaining}/${apiStatus.requestsLimit || '100'} req (Mode: ${apiStatus.quotaMode || 'normal'})`
         : 'Belum Terverifikasi';
 
-      const regNextText = apiStatus.nextRegularBudgetAvailableAt && apiStatus.regularBudgetCount >= 60
-        ? ` (Tersedia lagi: ${new Date(apiStatus.nextRegularBudgetAvailableAt).toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta' })} WIB)`
+      const availFormatted = formatBudgetAvailableTime(apiStatus.nextRegularBudgetAvailableAt);
+      const isFuture = typeof apiStatus.nextRegularBudgetAvailableAt === 'number' && apiStatus.nextRegularBudgetAvailableAt > Date.now();
+      const regNextText = (apiStatus.regularBudgetCount >= 60 && availFormatted)
+        ? (isFuture ? ` (Tersedia lagi: ${availFormatted})` : ` (${availFormatted})`)
         : '';
       const regBudgetText = `${apiStatus.regularBudgetCount || 0}/60 req${apiStatus.regularBudgetCount >= 60 ? ` ⚠️ Penuh${regNextText}` : ''}`;
       const prioBudgetText = `${apiStatus.priorityBudgetCount || 0}/20 req (Khusus Laporan Pertandingan)`;
@@ -667,5 +703,6 @@ module.exports = {
   // Helper exports untuk testing
   findFootballChannel,
   findInformationCategory,
-  buildFootballChannelOverwrites
+  buildFootballChannelOverwrites,
+  formatBudgetAvailableTime
 };
