@@ -4380,4 +4380,315 @@ describe('Football Info System Tests (Persib & Manchester City)', () => {
       }
     });
   });
+
+  describe('15. Production Stability, Season Resolution Engine, API-Football Parameter Integrity & Error Categorization', () => {
+    let originalFetch;
+
+    beforeEach(() => {
+      originalFetch = global.fetch;
+    });
+
+    afterEach(() => {
+      global.fetch = originalFetch;
+      delete process.env.FOOTBALL_API_PROVIDER;
+      delete process.env.FOOTBALL_API_KEY;
+      delete process.env.API_FOOTBALL_KEY;
+      delete process.env.RAPIDAPI_KEY;
+      delete process.env.RAPIDAPI_HOST;
+      delete process.env.FOOTBALL_DEFAULT_SEASON;
+      footballService.clearFootballCache();
+    });
+
+    test('15a. Mandatory Season Parameter: fetchClubFixtures menyertakan &season=... pada URL query API-Football v3', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_season_key_1';
+
+      const requestedUrls = [];
+      global.fetch = async (url) => {
+        requestedUrls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({ errors: {}, results: 0, response: [] })
+        };
+      };
+
+      // 1. Uji pemanggilan Persib Bandung
+      const resPersib = await footballService.fetchClubFixtures('persib', { from: '2026-11-09', to: '2026-12-09', forceRefresh: true });
+      assert.equal(resPersib.success, true);
+      assert.equal(requestedUrls.length, 1);
+      const persibUrl = requestedUrls[0];
+      assert.ok(persibUrl.includes('season=2026'), 'URL fixture Persib wajib menyertakan season=2026');
+      assert.ok(persibUrl.includes('team=2378'), 'URL fixture Persib wajib menyertakan team=2378');
+      assert.ok(persibUrl.includes('from=2026-11-09'), 'URL fixture Persib wajib menyertakan from=2026-11-09');
+      assert.ok(persibUrl.includes('to=2026-12-09'), 'URL fixture Persib wajib menyertakan to=2026-12-09');
+      assert.ok(persibUrl.includes('timezone=Asia/Jakarta'), 'URL fixture Persib menyertakan timezone Asia/Jakarta');
+
+      // 2. Uji pemanggilan Manchester City
+      requestedUrls.length = 0;
+      const resCity = await footballService.fetchClubFixtures('mancity', { from: '2026-11-09', to: '2026-12-09', forceRefresh: true });
+      assert.equal(resCity.success, true);
+      assert.equal(requestedUrls.length, 1);
+      const cityUrl = requestedUrls[0];
+      assert.ok(cityUrl.includes('season=2026'), 'URL fixture Man City wajib menyertakan season=2026');
+      assert.ok(cityUrl.includes('team=50'), 'URL fixture Man City wajib menyertakan team=50');
+      assert.ok(cityUrl.includes('from=2026-11-09'), 'URL fixture Man City wajib menyertakan from=2026-11-09');
+      assert.ok(cityUrl.includes('to=2026-12-09'), 'URL fixture Man City wajib menyertakan to=2026-12-09');
+    });
+
+    test('15b. Cross-Calendar Season Resolution: boundary dates (31 Des, 1 Jan, 30 Jun, 1 Jul, 1 Ags) & hierarki resolver', () => {
+      // 1. Boundary Dates - Format Cross-Year (Premier League & Liga 1)
+      assert.equal(footballService.resolveSeasonFromDate('2026-12-31'), 2026, '31 Desember 2026 adalah paruh awal musim 2026');
+      assert.equal(footballService.resolveSeasonFromDate('2027-01-01'), 2026, '1 Januari 2027 adalah paruh kedua musim 2026 (2026/2027)');
+      assert.equal(footballService.resolveSeasonFromDate('2027-06-30'), 2026, '30 Juni 2027 adalah akhir musim 2026 (2026/2027)');
+      assert.equal(footballService.resolveSeasonFromDate('2027-07-01'), 2027, '1 Juli 2027 adalah awal musim baru 2027 (2027/2028)');
+      assert.equal(footballService.resolveSeasonFromDate('2027-08-01'), 2027, '1 Agustus 2027 adalah musim 2027 (2027/2028)');
+
+      // 2. Boundary Dates - Format Calendar-Year (Tahun kalender tunggal)
+      assert.equal(footballService.resolveSeasonFromDate('2026-12-31', 'calendar'), 2026, 'Calendar-year 31 Des 2026 = 2026');
+      assert.equal(footballService.resolveSeasonFromDate('2027-01-01', 'calendar'), 2027, 'Calendar-year 1 Jan 2027 = 2027');
+      assert.equal(footballService.resolveSeasonFromDate('2027-06-30', 'calendar'), 2027, 'Calendar-year 30 Jun 2027 = 2027');
+      assert.equal(footballService.resolveSeasonFromDate('2027-07-01', 'calendar'), 2027, 'Calendar-year 1 Jul 2027 = 2027');
+      assert.equal(footballService.resolveSeasonFromDate('2027-08-01', 'calendar'), 2027, 'Calendar-year 1 Ags 2027 = 2027');
+
+      // 3. Prioritas opsi eksplisit options.season (prioritas tertinggi)
+      assert.equal(footballService.resolveFootballSeason('2026-11-09', 'persib', { season: 2024 }), 2024, 'options.season override prioritas tertinggi');
+      assert.equal(footballService.resolveFootballSeason('2026-11-09', 'persib', { season: '2025' }), 2025, 'options.season string dikonversi ke integer');
+
+      // 4. Override process.env.FOOTBALL_DEFAULT_SEASON
+      process.env.FOOTBALL_DEFAULT_SEASON = '2028';
+      assert.equal(footballService.resolveFootballSeason('2026-11-09', 'persib'), 2028, 'FOOTBALL_DEFAULT_SEASON override kalkulasi tanggal');
+      delete process.env.FOOTBALL_DEFAULT_SEASON;
+
+      // 5. Penanganan tanggal tidak valid -> fallback ke waktu sekarang
+      const fallbackSeason = footballService.resolveFootballSeason('invalid-date-string', 'persib');
+      assert.ok(typeof fallbackSeason === 'number' && Number.isFinite(fallbackSeason));
+    });
+
+    test('15c. Multi-Competition Normalization: mempertahankan league.season aktual tanpa fallback statis', () => {
+      // 1. Premier League dengan season 2025
+      const plItem = {
+        fixture: { id: 9001, date: '2025-10-15T19:00:00.000Z', status: { short: 'FT' }, venue: { name: 'Etihad Stadium' } },
+        league: { id: 39, name: 'Premier League', season: 2025, round: 'Regular Season - 8' },
+        teams: { home: { id: 50, name: 'Manchester City' }, away: { id: 33, name: 'Tottenham' } },
+        goals: { home: 3, away: 1 },
+        score: { fulltime: { home: 3, away: 1 } }
+      };
+      const normalizedPl = footballService.normalizeApiFootballFixture(plItem, 'mancity');
+      assert.equal(normalizedPl.competition.season, 2025, 'Season 2025 Premier League harus dipertahankan');
+      assert.equal(normalizedPl.competition.name, 'Premier League');
+
+      // 2. BRI Liga 1 dengan season 2024
+      const liga1Item = {
+        fixture: { id: 9002, date: '2024-09-23T12:00:00.000Z', status: { short: 'FT' }, venue: { name: 'GBLA' } },
+        league: { id: 800, name: 'BRI Liga 1', season: 2024, round: 'Regular Season - 6' },
+        teams: { home: { id: 2378, name: 'Persib Bandung' }, away: { id: 2380, name: 'Persija Jakarta' } },
+        goals: { home: 2, away: 0 },
+        score: { fulltime: { home: 2, away: 0 } }
+      };
+      const normalizedLiga1 = footballService.normalizeApiFootballFixture(liga1Item, 'persib');
+      assert.equal(normalizedLiga1.competition.season, 2024, 'Season 2024 BRI Liga 1 harus dipertahankan');
+
+      // 3. UEFA Champions League dengan season 2026
+      const uclItem = {
+        fixture: { id: 9003, date: '2026-11-25T20:00:00.000Z', status: { short: 'NS' } },
+        league: { id: 2, name: 'UEFA Champions League', season: 2026, round: 'Group Stage - 5' },
+        teams: { home: { id: 50, name: 'Manchester City' }, away: { id: 505, name: 'Inter Milan' } },
+        goals: { home: null, away: null },
+        score: {}
+      };
+      const normalizedUcl = footballService.normalizeApiFootballFixture(uclItem, 'mancity');
+      assert.equal(normalizedUcl.competition.season, 2026, 'Season 2026 UCL harus dipertahankan');
+
+      // 4. Fixture tanpa league.season -> dihitung dari f.date, bukan statis 2026
+      const noSeasonItem = {
+        fixture: { id: 9004, date: '2025-04-10T15:00:00.000Z', status: { short: 'FT' } },
+        league: { id: 800, name: 'Piala Indonesia' },
+        teams: { home: { id: 2378, name: 'Persib Bandung' }, away: { id: 2381, name: 'Arema FC' } },
+        goals: { home: 1, away: 0 },
+        score: {}
+      };
+      const normalizedNoSeason = footballService.normalizeApiFootballFixture(noSeasonItem, 'persib');
+      assert.equal(normalizedNoSeason.competition.season, 2024, 'Bulan April 2025 dihitung sebagai season 2024 untuk liga cross-year');
+    });
+
+    test('15d. Error Categorization & Quota Guard: respon API-Football { errors: { season: ... } } dikategorikan INVALID_PARAMETERS', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_season_error_guard';
+
+      let fetchCount = 0;
+      global.fetch = async () => {
+        fetchCount++;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            get: 'fixtures',
+            parameters: { team: '2378' },
+            errors: { season: 'The Season field is required.' },
+            results: 0,
+            response: []
+          })
+        };
+      };
+
+      // 1. Fetch pertama menghasilkan error INVALID_PARAMETERS
+      const res = await footballService.fetchClubFixtures('persib', { forceRefresh: true });
+      assert.equal(res.success, false, 'Fetch dengan error season harus gagal');
+      assert.equal(res.unavailableReason, 'INVALID_PARAMETERS');
+      assert.equal(res.failureCategory, 'INVALID_PARAMETERS');
+      assert.equal(fetchCount, 1);
+
+      // Verifikasi syncStatus tercatat sebagai INVALID_PARAMETERS
+      const persibState = footballConfig.getClubSyncState('persib');
+      assert.equal(persibState.syncStatus, 'INVALID_PARAMETERS');
+      assert.ok(persibState.lastError.includes('season: The Season field is required'));
+
+      // 2. Fetch kedua (tanpa forceRefresh) harus tertahan oleh Negative Cache (Failure Cooldown 1 jam)
+      // Request HTTP TIDAK BOLEH dikirimkan ke provider!
+      const res2 = await footballService.fetchClubFixtures('persib');
+      assert.equal(res2.success, false);
+      assert.equal(res2.inCooldown, true, 'Harus dalam failure cooldown');
+      assert.equal(fetchCount, 1, 'HTTP Fetch tidak boleh diulang saat dalam failure cooldown (hemat kuota 60/60)');
+    });
+
+    test('15e. fetchStandings Dynamic Season: fetchStandings tidak menggunakan hardcoded default', async () => {
+      // 1. Pemanggilan tanpa parameter season -> dihitung otomatis dari tanggal saat ini
+      const autoStandings = await footballService.fetchStandings(39, 'mancity', null, { allowMock: true });
+      assert.ok(autoStandings);
+      assert.equal(typeof autoStandings.season, 'number');
+      assert.ok(autoStandings.season >= 2024 && autoStandings.season <= 2030);
+
+      // 2. Pemanggilan dengan parameter season eksplisit
+      const customStandings = await footballService.fetchStandings(39, 'mancity', 2024, { allowMock: true });
+      assert.equal(customStandings.season, 2024, 'Season eksplisit harus dihormati');
+    });
+
+    test('15f. /football-setup status Diagnostics: status command menampilkan status INVALID_PARAMETERS secara akurat', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_status_diag_key';
+
+      // Set state klub Persib ke INVALID_PARAMETERS
+      footballConfig.updateClubSyncState('persib', {
+        syncStatus: 'INVALID_PARAMETERS',
+        syncStatusLabel: 'Parameter / Musim Tidak Valid',
+        lastError: 'API-Football Error: season: The Season field is required.',
+        failureCategory: 'INVALID_PARAMETERS',
+        retryAfter: Date.now() + 3600000
+      });
+
+      const apiStatus = footballService.getFootballApiStatus();
+      assert.equal(apiStatus.syncStatus, 'INVALID_PARAMETERS', 'Global syncStatus harus membedakan INVALID_PARAMETERS');
+      assert.ok(apiStatus.syncStatusLabel.includes('Parameter / Musim Tidak Valid'));
+      assert.equal(apiStatus.clubSync.persib.syncStatus, 'INVALID_PARAMETERS');
+    });
+
+    test('15g. Provider Credentials: 4 kondisi pengujian (Direct +/- key, RapidAPI +/- key) & isolasi total', () => {
+      // Kondisi 1: Direct dengan FOOTBALL_API_KEY valid
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'direct_key_secret_123';
+      delete process.env.RAPIDAPI_KEY;
+      const directValid = footballService.getProviderConfig();
+      assert.equal(directValid.configured, true);
+      assert.equal(directValid.provider, 'direct');
+      assert.equal(directValid.headers['x-apisports-key'], 'direct_key_secret_123');
+      assert.equal(directValid.headers['x-rapidapi-key'], undefined);
+
+      // Kondisi 2: Direct tanpa FOOTBALL_API_KEY (walaupun RAPIDAPI_KEY ada, Direct tidak boleh pakai RAPIDAPI_KEY)
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      delete process.env.FOOTBALL_API_KEY;
+      delete process.env.API_FOOTBALL_KEY;
+      process.env.RAPIDAPI_KEY = 'some_rapid_key_999';
+      const directMissing = footballService.getProviderConfig();
+      assert.equal(directMissing.configured, false);
+      assert.equal(directMissing.error, 'CREDENTIAL_MISSING');
+      assert.ok(directMissing.message.includes('FOOTBALL_API_KEY belum dikonfigurasi'));
+
+      // Kondisi 3: RapidAPI dengan RAPIDAPI_KEY valid
+      process.env.FOOTBALL_API_PROVIDER = 'rapidapi';
+      process.env.RAPIDAPI_KEY = 'rapid_key_valid_456';
+      delete process.env.FOOTBALL_API_KEY;
+      const rapidValid = footballService.getProviderConfig();
+      assert.equal(rapidValid.configured, true);
+      assert.equal(rapidValid.provider, 'rapidapi');
+      assert.equal(rapidValid.headers['x-rapidapi-key'], 'rapid_key_valid_456');
+      assert.equal(rapidValid.headers['x-apisports-key'], undefined);
+
+      // Kondisi 4: RapidAPI tanpa RAPIDAPI_KEY (walaupun FOOTBALL_API_KEY ada, RapidAPI tidak boleh fallback ke FOOTBALL_API_KEY)
+      process.env.FOOTBALL_API_PROVIDER = 'rapidapi';
+      delete process.env.RAPIDAPI_KEY;
+      process.env.FOOTBALL_API_KEY = 'direct_key_secret_123';
+      const rapidMissing = footballService.getProviderConfig();
+      assert.equal(rapidMissing.configured, false);
+      assert.equal(rapidMissing.error, 'CREDENTIAL_MISSING');
+      assert.ok(rapidMissing.message.includes('RAPIDAPI_KEY belum dikonfigurasi'));
+    });
+
+    test('15h. /football-setup status: strictly read-only, menampilkan season untuk setiap klub, dan membedakan jenis error', async () => {
+      process.env.FOOTBALL_API_PROVIDER = 'direct';
+      process.env.FOOTBALL_API_KEY = 'test_diag_readonly_key';
+
+      // Pasang state sinkronisasi klub dengan season
+      footballConfig.updateClubSyncState('persib', {
+        syncStatus: 'SUCCESS',
+        syncStatusLabel: 'Berhasil Tersinkronisasi',
+        season: 2026,
+        fixturesCount: 5,
+        lastSuccessfulSyncAt: new Date().toISOString()
+      });
+      footballConfig.updateClubSyncState('mancity', {
+        syncStatus: 'INVALID_PARAMETERS',
+        syncStatusLabel: 'Parameter / Musim Tidak Valid',
+        season: 2026,
+        lastError: 'API-Football Error: season: The Season field is required.',
+        failureCategory: 'INVALID_PARAMETERS'
+      });
+
+      // Catat state disk sebelum status command
+      const stateBefore = JSON.stringify(footballConfig.getGlobalFootballState());
+
+      // Mock Discord Interaction
+      let repliedEmbeds = [];
+      const mockInteraction = {
+        guild: mockGuild,
+        user: { id: 'admin-test' },
+        member: { id: 'admin-test', permissions: { has: () => true } },
+        options: { getSubcommand: () => 'status' },
+        deferReply: async () => {},
+        editReply: async (payload) => {
+          repliedEmbeds = payload.embeds || [];
+        }
+      };
+
+      let fetchAttempted = false;
+      global.fetch = async () => {
+        fetchAttempted = true;
+        throw new Error('HTTP request tidak boleh terjadi pada status!');
+      };
+
+      await footballSetupCmd.execute(mockInteraction);
+
+      // 1. Verifikasi 0 HTTP request
+      assert.equal(fetchAttempted, false, '/football-setup status TIDAK BOLEH memicu HTTP fetch');
+
+      // 2. Verifikasi 0 mutasi state
+      const stateAfter = JSON.stringify(footballConfig.getGlobalFootballState());
+      assert.equal(stateBefore, stateAfter, '/football-setup status tidak boleh memutasi state');
+
+      // 3. Verifikasi Embed menampilkan season tiap klub dan status
+      assert.equal(repliedEmbeds.length, 1);
+      const embedData = repliedEmbeds[0].data || {};
+      const fields = embedData.fields || [];
+      const persibField = fields.find(f => f.name && f.name.includes('Persib Bandung'));
+      const cityField = fields.find(f => f.name && f.name.includes('Manchester City'));
+
+      assert.ok(persibField, 'Field Persib harus ada');
+      assert.ok(cityField, 'Field Manchester City harus ada');
+      assert.ok(persibField.name.includes('Musim 2026'), 'Field Persib menampilkan info musim 2026');
+      assert.ok(cityField.name.includes('Musim 2026'), 'Field Man City menampilkan info musim 2026');
+      assert.ok(cityField.value.includes('Parameter / Konfigurasi Musim Tidak Valid'), 'Status Man City mendeteksi INVALID_PARAMETERS');
+    });
+  });
 });

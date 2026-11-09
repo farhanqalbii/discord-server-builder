@@ -215,6 +215,8 @@ module.exports = {
           ? new Date(persibSync.lastSuccessfulSyncAt).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB'
           : 'Data Cache Sebelumnya';
         nextPersibText = `**${next.homeTeam?.name || 'Persib'}** vs **${next.awayTeam?.name || 'Lawan'}** (${badge})\n🏆 ${next.competition?.name || 'Kompetisi'}\n📅 ${next.formattedDateId || next.kickOffUtc} (${next.timeWib || ''})\n*(Data Terakhir Diketahui: ${syncTimeLabel})*`;
+      } else if (persibSync && persibSync.syncStatus === 'INVALID_PARAMETERS') {
+        nextPersibText = `⚠️ *Parameter / Konfigurasi Musim Tidak Valid (${persibSync.lastError || 'Periksa Konfigurasi Season'}).*`;
       } else if (persibSync && persibSync.syncStatus === 'IN_COOLDOWN') {
         const isFiniteRetry = typeof persibSync.retryAfter === 'number' && Number.isFinite(persibSync.retryAfter) && persibSync.retryAfter > Date.now();
         const waitSec = isFiniteRetry ? Math.ceil((persibSync.retryAfter - Date.now()) / 1000) : 60;
@@ -241,6 +243,8 @@ module.exports = {
           ? new Date(citySync.lastSuccessfulSyncAt).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB'
           : 'Data Cache Sebelumnya';
         nextCityText = `**${next.homeTeam?.name || 'Manchester City'}** vs **${next.awayTeam?.name || 'Lawan'}** (${badge})\n🏆 ${next.competition?.name || 'Kompetisi'}\n📅 ${next.formattedDateId || next.kickOffUtc} (${next.timeWib || ''})\n*(Data Terakhir Diketahui: ${syncTimeLabel})*`;
+      } else if (citySync && citySync.syncStatus === 'INVALID_PARAMETERS') {
+        nextCityText = `⚠️ *Parameter / Konfigurasi Musim Tidak Valid (${citySync.lastError || 'Periksa Konfigurasi Season'}).*`;
       } else if (citySync && citySync.syncStatus === 'IN_COOLDOWN') {
         const isFiniteRetry = typeof citySync.retryAfter === 'number' && Number.isFinite(citySync.retryAfter) && citySync.retryAfter > Date.now();
         const waitSec = isFiniteRetry ? Math.ceil((citySync.retryAfter - Date.now()) / 1000) : 60;
@@ -282,6 +286,8 @@ module.exports = {
       let syncDisplay = '⚪ Belum Pernah Tersinkronisasi (Never Synced)';
       if (apiStatus.syncStatus === 'SUCCESS') {
         syncDisplay = `🟢 Berhasil Tersinkronisasi (${lastSyncText})`;
+      } else if (apiStatus.syncStatus === 'INVALID_PARAMETERS') {
+        syncDisplay = `🔴 Parameter / Musim Tidak Valid (${apiStatus.lastError || 'Periksa Konfigurasi Season'})`;
       } else if (apiStatus.syncStatus === 'IN_COOLDOWN') {
         const cooldownEntries = Object.values(apiStatus.activeCooldowns || {});
         const first = cooldownEntries[0];
@@ -314,6 +320,8 @@ module.exports = {
           schedulerDisplay = `🟡 Berjalan — Discovery Terjeda Budget (Tersedia lagi: ${availText})`;
         } else if (apiStatus.syncStatus === 'IN_COOLDOWN') {
           schedulerDisplay = `🟡 Berjalan — Discovery Terjeda Backoff Cooldown`;
+        } else if (apiStatus.syncStatus === 'INVALID_PARAMETERS') {
+          schedulerDisplay = `🔴 Berjalan — Discovery Terhenti (Parameter / Musim Tidak Valid)`;
         } else {
           schedulerDisplay = '🟢 Berjalan Normal (Heartbeat 60s)';
         }
@@ -366,8 +374,8 @@ module.exports = {
           `• **Riwayat Notifikasi:** ${remindersCount} Pengingat • ${reportsCount} Laporan Hasil\n`
         )
         .addFields(
-          { name: '🔵 Jadwal Terdekat: Persib Bandung', value: nextPersibText, inline: false },
-          { name: '🩵 Jadwal Terdekat: Manchester City', value: nextCityText, inline: false }
+          { name: `🔵 Jadwal Terdekat: Persib Bandung${persibSync?.season ? ` (Musim ${persibSync.season})` : ''}`, value: nextPersibText, inline: false },
+          { name: `🩵 Jadwal Terdekat: Manchester City${citySync?.season ? ` (Musim ${citySync.season})` : ''}`, value: nextCityText, inline: false }
         )
         .setFooter({ text: 'Discord Server Builder • Football Engine v2' })
         .setTimestamp();

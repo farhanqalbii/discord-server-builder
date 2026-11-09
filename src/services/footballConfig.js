@@ -1109,7 +1109,9 @@ function registerWatchlistFixture(fixture, options = {}) {
       id: fixture.competition?.id || null,
       name: fixture.competition?.name || null,
       type: fixture.competition?.type || 'league',
-      season: fixture.competition?.season || 2026,
+      season: (typeof fixture.competition?.season === 'number' && Number.isFinite(fixture.competition.season))
+        ? fixture.competition.season
+        : null,
       stage: fixture.competition?.stage || null
     },
     homeTeam: {

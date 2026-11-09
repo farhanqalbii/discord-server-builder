@@ -88,6 +88,11 @@ const FAILURE_POLICIES = {
     initialMs: 5 * 60 * 1000,
     maxMs: 30 * 60 * 1000,
     jitterMs: 15 * 1000
+  },
+  INVALID_PARAMETERS: {
+    initialMs: 60 * 60 * 1000, // 1 jam backoff (jangan spam request saat parameter atau season salah)
+    maxMs: 24 * 60 * 60 * 1000,
+    jitterMs: 0
   }
 };
 
@@ -99,17 +104,20 @@ const FAILURE_POLICIES = {
 function categorizeFixtureError(err) {
   if (!err) return 'FETCH_FAILED';
   if (err.code === 'BUDGET_EXHAUSTED') return 'BUDGET_EXHAUSTED';
-  if (err.code === 'ETIMEDOUT' || err.name === 'AbortError' || err.message?.includes('timeout') || err.message?.includes('ENOTFOUND') || err.message?.includes('ECONNREFUSED')) {
-    return 'NETWORK_TIMEOUT';
+  if (err.code === 'UNAUTHORIZED' || err.status === 401 || err.status === 403) {
+    return 'UNAUTHORIZED';
   }
   if (err.code === 'RATE_LIMITED' || err.status === 429) {
     return 'RATE_LIMITED';
   }
-  if (err.code === 'UNAUTHORIZED' || err.status === 401 || err.status === 403) {
-    return 'UNAUTHORIZED';
-  }
   if (err.code === 'PLAN_RESTRICTION') {
     return 'PLAN_RESTRICTION';
+  }
+  if (err.code === 'INVALID_PARAMETERS' || (typeof err.status === 'number' && err.status === 400)) {
+    return 'INVALID_PARAMETERS';
+  }
+  if (err.code === 'ETIMEDOUT' || err.name === 'AbortError' || err.message?.includes('timeout') || err.message?.includes('ENOTFOUND') || err.message?.includes('ECONNREFUSED')) {
+    return 'NETWORK_TIMEOUT';
   }
   if (err.code === 'INVALID_RESPONSE' || err.code === 'INVALID_JSON') {
     return 'INVALID_RESPONSE';
@@ -181,7 +189,8 @@ const CLUBS = {
     color: 0x005BAC, // Biru Persib
     logoUrl: 'https://media.api-sports.io/football/teams/2378.png',
     venue: 'Stadion Gelora Bandung Lautan Api',
-    defaultLeagueName: 'BRI Liga 1 Indonesia'
+    defaultLeagueName: 'BRI Liga 1 Indonesia',
+    seasonCalendarType: 'cross-year'
   },
   MANCITY: {
     key: 'mancity',
@@ -193,7 +202,8 @@ const CLUBS = {
     color: 0x6CABDD, // Sky Blue City
     logoUrl: 'https://media.api-sports.io/football/teams/50.png',
     venue: 'Etihad Stadium',
-    defaultLeagueName: 'Premier League'
+    defaultLeagueName: 'Premier League',
+    seasonCalendarType: 'cross-year'
   }
 };
 
@@ -262,6 +272,81 @@ function getSearchDateRange(startDateInput = null, daysAhead = DEFAULT_SEARCH_DA
     endDate: endWib.isoDate,
     daysAhead: validDays
   };
+}
+
+/**
+ * Resolusi tahun awal musim (season) dari tanggal pertandingan.
+ * Pada format lintas tahun (cross-year, misal Liga 1 & Premier League):
+ * - Bulan Juli - Desember (bulan 7-12) adalah awal musim (tahun Y).
+ * - Bulan Januari - Juni (bulan 1-6) adalah paruh kedua musim berjalan (tahun Y - 1).
+ * Pada format tahun kalender tunggal (calendar):
+ * - Menggunakan tahun kalender langsung (tahun Y).
+ * @param {string|Date|number} dateInput
+ * @param {'cross-year'|'calendar'} [calendarType='cross-year']
+ * @returns {number|null}
+ */
+function resolveSeasonFromDate(dateInput, calendarType = 'cross-year') {
+  if (!dateInput) return null;
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (isNaN(d.getTime())) return null;
+
+  const wib = getWibDateParts(d);
+  const [yearStr, monthStr] = (wib.isoDate || '').split('-');
+  const year = parseInt(yearStr, 10);
+  const month = parseInt(monthStr, 10);
+  if (!Number.isFinite(year) || !Number.isFinite(month)) return null;
+
+  if (calendarType === 'cross-year') {
+    return month >= 7 ? year : year - 1;
+  }
+  return year;
+}
+
+/**
+ * Menentukan parameter season API-Football secara konsisten, aman, dan dapat dikonfigurasi.
+ * Prioritas penentuan:
+ * 1. options.season (jika diberikan secara eksplisit)
+ * 2. process.env.FOOTBALL_DEFAULT_SEASON (jika diatur di environment hosting)
+ * 3. clubConfig.defaultSeason (jika ada pada konfigurasi klub)
+ * 4. Perhitungan tanggal dinamis berdasarkan zona WIB dan tipe musim klub
+ * @param {string|Date|number} dateInput
+ * @param {string} [clubKey]
+ * @param {object} [options]
+ * @returns {number}
+ */
+function resolveFootballSeason(dateInput, clubKey = null, options = {}) {
+  // 1. Opsi eksplisit dari pemanggil
+  if (options && options.season !== undefined && options.season !== null) {
+    const parsed = Number(options.season);
+    if (Number.isFinite(parsed) && parsed >= 1900 && parsed <= 2100) {
+      return Math.floor(parsed);
+    }
+  }
+
+  // 2. Override environment variable jika valid
+  if (process.env.FOOTBALL_DEFAULT_SEASON) {
+    const envSeason = Number(process.env.FOOTBALL_DEFAULT_SEASON);
+    if (Number.isFinite(envSeason) && envSeason >= 1900 && envSeason <= 2100) {
+      return Math.floor(envSeason);
+    }
+  }
+
+  // 3. Konfigurasi default klub jika ada
+  const club = clubKey ? (CLUBS[clubKey.toUpperCase()] || null) : null;
+  if (club && typeof club.defaultSeason === 'number' && Number.isFinite(club.defaultSeason)) {
+    return club.defaultSeason;
+  }
+
+  // 4. Kalkulasi otomatis dari tanggal (WIB)
+  const calendarType = club?.seasonCalendarType || 'cross-year';
+  const calculated = resolveSeasonFromDate(dateInput, calendarType);
+  if (typeof calculated === 'number' && Number.isFinite(calculated)) {
+    return calculated;
+  }
+
+  // Fallback dari waktu saat ini
+  const currentCalculated = resolveSeasonFromDate(Date.now(), calendarType);
+  return currentCalculated || new Date().getFullYear();
 }
 
 /**
@@ -371,9 +456,8 @@ function getProviderConfig() {
       };
     }
   } else if (rawProvider === 'rapidapi') {
-    // B. Pilihan Eksplisit RapidAPI
-    const keyToUse = rapidKey || directKey;
-    if (!keyToUse) {
+    // B. Pilihan Eksplisit RapidAPI - JANGAN mencampur directKey ke header RapidAPI
+    if (!rapidKey) {
       resolved = {
         configured: false,
         provider: 'rapidapi',
@@ -388,11 +472,11 @@ function getProviderConfig() {
         displayName: 'API-Football (RapidAPI)',
         baseUrl: 'https://api-football-v1.p.rapidapi.com/v3',
         headers: {
-          'x-rapidapi-key': keyToUse,
+          'x-rapidapi-key': rapidKey,
           'x-rapidapi-host': rapidHost
         },
         host: rapidHost,
-        keyMasked: keyToUse.length > 8 ? `${keyToUse.slice(0, 4)}...${keyToUse.slice(-4)}` : '****'
+        keyMasked: rapidKey.length > 8 ? `${rapidKey.slice(0, 4)}...${rapidKey.slice(-4)}` : '****'
       };
     }
   } else if (rawProvider && rawProvider !== 'direct' && rawProvider !== 'rapidapi') {
@@ -510,6 +594,7 @@ function getFootballApiStatus() {
   let syncStatusLabel = 'Belum Pernah Tersinkronisasi (Never Synced)';
 
   const clubs = [persibSync, citySync];
+  const hasInvalidParams = clubs.some(c => c.syncStatus === 'INVALID_PARAMETERS' || c.failureCategory === 'INVALID_PARAMETERS');
   const hasFailure = clubs.some(c => c.syncStatus === 'FAILED');
   const hasCooldown = Object.keys(activeCooldowns).length > 0 || clubs.some(c => c.syncStatus === 'IN_COOLDOWN');
   const hasProviderQuotaLow = clubs.some(c => c.syncStatus === 'PROVIDER_QUOTA_LOW');
@@ -517,7 +602,10 @@ function getFootballApiStatus() {
   const allSuccess = clubs.every(c => c.syncStatus === 'SUCCESS' || c.syncStatus === 'EMPTY_SUCCESS');
   const anySuccess = clubs.some(c => c.syncStatus === 'SUCCESS' || c.syncStatus === 'EMPTY_SUCCESS');
 
-  if (hasFailure) {
+  if (hasInvalidParams) {
+    syncStatus = 'INVALID_PARAMETERS';
+    syncStatusLabel = `Parameter / Musim Tidak Valid (${persibSync.lastError || citySync.lastError || 'Periksa Konfigurasi Season'})`;
+  } else if (hasFailure) {
     syncStatus = 'FAILED';
     syncStatusLabel = `Gagal Sinkronisasi (${persibSync.lastError || citySync.lastError || connHealth.lastError || 'Terjadi Kesalahan'})`;
   } else if (hasCooldown) {
@@ -910,6 +998,9 @@ async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = REQUEST_TIMEO
         } else if (lowerErr.includes('plan') || lowerErr.includes('subscription')) {
           errCode = 'PLAN_RESTRICTION';
           healthStatus = 'unauthorized';
+        } else if (lowerErr.includes('season') || lowerErr.includes('parameter') || lowerErr.includes('required') || lowerErr.includes('invalid') || lowerErr.includes('format')) {
+          errCode = 'INVALID_PARAMETERS';
+          healthStatus = 'unavailable';
         }
 
         updateConnectionHealth({ status: healthStatus, lastError: errorDetail });
@@ -1237,7 +1328,9 @@ function normalizeApiFootballFixture(item, clubKey) {
       id: String(league.id || league.name || 'comp'),
       name: league.name || 'Kompetisi',
       type: competitionType,
-      season: league.season || 2026,
+      season: (typeof league.season === 'number' && Number.isFinite(league.season))
+        ? league.season
+        : (resolveSeasonFromDate(f.date) || null),
       stage: league.round || null,
       logo: league.logo || null
     },
@@ -1336,6 +1429,7 @@ async function fetchClubFixtures(clubKey, options = {}) {
   const dateRange = getSearchDateRange(options.from || now, options.daysAhead || DEFAULT_SEARCH_DAYS);
   const startDate = options.from || dateRange.startDate;
   const endDate = options.to || dateRange.endDate;
+  const season = resolveFootballSeason(startDate, club.key, options);
 
   const rangeCacheKey = `fixtures:${club.key}:${startDate}:${endDate}`;
 
@@ -1539,9 +1633,9 @@ async function fetchClubFixtures(clubKey, options = {}) {
 
     try {
       syncProviderConfigInvalidation(providerCfg);
-      // Endpoint /fixtures menggunakan parameter from, to, team, dan timezone=Asia/Jakarta
-      // Kompatibel 100% dengan Free Tier API-Football (tanpa parameter 'next')
-      const fixturesUrl = `${providerCfg.baseUrl}/fixtures?team=${club.apiFootballId}&from=${encodeURIComponent(startDate)}&to=${encodeURIComponent(endDate)}&timezone=Asia/Jakarta`;
+      // Endpoint /fixtures menggunakan parameter team, season, from, to, dan timezone=Asia/Jakarta
+      // Parameter season adalah wajib pada API-Football v3 saat memfilter berdasarkan team
+      const fixturesUrl = `${providerCfg.baseUrl}/fixtures?team=${club.apiFootballId}&season=${season}&from=${encodeURIComponent(startDate)}&to=${encodeURIComponent(endDate)}&timezone=Asia/Jakarta`;
 
       const fixturesData = await fetchJsonWithTimeout(fixturesUrl, providerCfg.headers, REQUEST_TIMEOUT_MS, false, 'REGULAR');
 
@@ -1582,6 +1676,7 @@ async function fetchClubFixtures(clubKey, options = {}) {
         lastError: null,
         failureCategory: null,
         retryAfter: null,
+        season,
         dateRange: `${startDate} s/d ${endDate}`,
         fixturesCount: combined.length
       });
@@ -1603,6 +1698,7 @@ async function fetchClubFixtures(clubKey, options = {}) {
           expiresAt: now + FIXTURES_EMPTY_TTL_MS,
           startDate,
           endDate,
+          season,
           clubKey: club.key
         };
         memoryCache.set(rangeCacheKey, entry);
@@ -1612,6 +1708,7 @@ async function fetchClubFixtures(clubKey, options = {}) {
           success: true,
           source: 'api-football',
           isMock: false,
+          season,
           fetchedAt: entry.fetchedAt,
           expiresAt: entry.expiresAt,
           httpStatus: 200,
@@ -1635,6 +1732,7 @@ async function fetchClubFixtures(clubKey, options = {}) {
         expiresAt: now + ttl,
         startDate,
         endDate,
+        season,
         clubKey: club.key
       };
 
@@ -1650,6 +1748,7 @@ async function fetchClubFixtures(clubKey, options = {}) {
         success: true,
         source: 'api-football',
         isMock: false,
+        season,
         fetchedAt: entry.fetchedAt,
         expiresAt: entry.expiresAt,
         httpStatus: 200,
@@ -1684,11 +1783,14 @@ async function fetchClubFixtures(clubKey, options = {}) {
 
         updateClubSyncState(club.key, {
           lastAttemptAt: new Date().toISOString(),
-          syncStatus: 'FAILED',
-          syncStatusLabel: `Gagal Sinkronisasi (${category})`,
+          syncStatus: category === 'INVALID_PARAMETERS' ? 'INVALID_PARAMETERS' : 'FAILED',
+          syncStatusLabel: category === 'INVALID_PARAMETERS'
+            ? 'Parameter / Musim Tidak Valid'
+            : `Gagal Sinkronisasi (${category})`,
           lastError: err.message,
           failureCategory: category,
           retryAfter,
+          season,
           dateRange: `${startDate} s/d ${endDate}`
         });
       }
@@ -1703,6 +1805,7 @@ async function fetchClubFixtures(clubKey, options = {}) {
         success: false,
         source: 'none',
         isMock: false,
+        season,
         error: err.message,
         unavailableReason: (category === 'NETWORK_TIMEOUT' || category === 'HTTP_5XX' || category === 'INVALID_RESPONSE' || category === 'FETCH_FAILED')
           ? 'FETCH_FAILED'
@@ -1951,13 +2054,16 @@ async function fetchMatchDetails(fixtureId, clubKey, options = {}) {
  * Mengambil klasemen terbaru untuk kompetisi tertentu (khusus liga atau fase grup)
  * @param {string|number} competitionId
  * @param {string} clubKey
- * @param {number} [season=2026]
+ * @param {number|null} [season=null] - Jika null, otomatis dihitung dari musim kompetisi klub saat ini
  * @param {object} [options]
  * @returns {Promise<object|null>}
  */
-async function fetchStandings(competitionId, clubKey, season = 2026, options = {}) {
+async function fetchStandings(competitionId, clubKey, season = null, options = {}) {
   const club = CLUBS[clubKey?.toUpperCase()] || CLUBS.PERSIB;
-  const cacheKey = `standings:${competitionId}:${season}`;
+  const targetSeason = (typeof season === 'number' && Number.isFinite(season))
+    ? season
+    : resolveFootballSeason(Date.now(), club.key, options);
+  const cacheKey = `standings:${competitionId}:${targetSeason}`;
 
   // Jalur Mock Khusus Simulasi
   if (options.allowMock) {
@@ -1971,7 +2077,7 @@ async function fetchStandings(competitionId, clubKey, season = 2026, options = {
       ];
       return {
         competitionName: 'BRI Liga 1 Indonesia',
-        season,
+        season: targetSeason,
         standings: mockTable,
         targetTeamStanding: mockTable[0],
         source: 'mock',
@@ -1986,7 +2092,7 @@ async function fetchStandings(competitionId, clubKey, season = 2026, options = {
     ];
     return {
       competitionName: 'Premier League',
-      season,
+      season: targetSeason,
       standings: mockCityTable,
       targetTeamStanding: mockCityTable[1],
       source: 'mock',
@@ -2008,7 +2114,7 @@ async function fetchStandings(competitionId, clubKey, season = 2026, options = {
   }
 
   try {
-    const url = `${providerCfg.baseUrl}/standings?league=${encodeURIComponent(competitionId)}&season=${season}`;
+    const url = `${providerCfg.baseUrl}/standings?league=${encodeURIComponent(competitionId)}&season=${targetSeason}`;
     const data = await fetchJsonWithTimeout(url, providerCfg.headers, REQUEST_TIMEOUT_MS, false, 'REGULAR');
 
     if (data && Array.isArray(data.response) && data.response[0]?.league?.standings) {
@@ -2031,7 +2137,7 @@ async function fetchStandings(competitionId, clubKey, season = 2026, options = {
 
       const standingsResult = {
         competitionName: data.response[0].league.name || 'Klasemen Liga',
-        season,
+        season: targetSeason,
         standings: normalized,
         targetTeamStanding: normalized.find(t => t.isTargetClub) || null,
         source: 'api-football',
@@ -2120,5 +2226,7 @@ module.exports = {
   getFootballCacheStatus,
   FAILURE_POLICIES,
   categorizeFixtureError,
-  calculateFailureCooldown
+  calculateFailureCooldown,
+  resolveSeasonFromDate,
+  resolveFootballSeason
 };
