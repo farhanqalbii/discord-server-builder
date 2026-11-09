@@ -130,22 +130,24 @@ function calculateNextPollAt(fixture) {
   // Jika waktu kick-off diketahui
   if (fixture.kickOffUtc) {
     const kickTime = new Date(fixture.kickOffUtc).getTime();
-    const diff = kickTime - now;
+    if (typeof kickTime === 'number' && Number.isFinite(kickTime)) {
+      const diff = kickTime - now;
 
-    if (diff <= 30 * 60 * 1000 && diff > 0) {
-      // 30 menit sebelum kickoff
-      return now + (10 * 60 * 1000);
+      if (diff <= 30 * 60 * 1000 && diff > 0) {
+        // 30 menit sebelum kickoff
+        return now + (10 * 60 * 1000);
+      }
+      if (diff <= 2 * 60 * 60 * 1000 && diff > 0) {
+        // 2 jam sebelum kickoff
+        return now + (20 * 60 * 1000);
+      }
+      if (diff > 2 * 60 * 60 * 1000) {
+        // Masih jauh (> 2 jam): jadwalkan pemeriksaan 30 menit sebelum kickoff
+        return Math.max(now + 60 * 60 * 1000, kickTime - 30 * 60 * 1000);
+      }
+      // Kick-off sudah lewat tapi status belum LIVE: poll tiap 5-10 menit
+      return now + (isBudgetLow ? 10 * 60 * 1000 : 5 * 60 * 1000);
     }
-    if (diff <= 2 * 60 * 60 * 1000 && diff > 0) {
-      // 2 jam sebelum kickoff
-      return now + (20 * 60 * 1000);
-    }
-    if (diff > 2 * 60 * 60 * 1000) {
-      // Masih jauh (> 2 jam): jadwalkan pemeriksaan 30 menit sebelum kickoff
-      return Math.max(now + 60 * 60 * 1000, kickTime - 30 * 60 * 1000);
-    }
-    // Kick-off sudah lewat tapi status belum LIVE: poll tiap 5-10 menit
-    return now + (isBudgetLow ? 10 * 60 * 1000 : 5 * 60 * 1000);
   }
 
   return now + 60 * 60 * 1000;
@@ -199,6 +201,12 @@ async function checkFootballForGuild(client, guildId, options = {}) {
   if (config.mancityEnabled !== false) enabledClubs.push('mancity');
 
   const allFixtures = [];
+  const existingState = getGuildFootballState(guildId) || {};
+  let existingFixtures = Array.isArray(existingState.fixturesCache)
+    ? existingState.fixturesCache.filter(f => enabledClubs.includes(f.clubKey))
+    : [];
+  let anyFetchSucceeded = false;
+
   for (const cKey of enabledClubs) {
     try {
       let fixtures = null;
@@ -209,24 +217,37 @@ async function checkFootballForGuild(client, guildId, options = {}) {
       }
 
       if (Array.isArray(fixtures)) {
-        allFixtures.push(...fixtures);
+        if (fixtures.success !== false) {
+          anyFetchSucceeded = true;
+          // Hapus fixture lama klub ini dan ganti dengan hasil terbaru
+          existingFixtures = existingFixtures.filter(f => f.clubKey !== cKey);
+          existingFixtures.push(...fixtures);
+        } else {
+          // Fetch gagal atau budget exhausted: JANGAN menimpa existingFixtures untuk klub ini!
+          logger.debug(`[FootballScheduler] Fetch fixtures untuk ${cKey} di ${guild.name} tidak sukses (${fixtures.unavailableReason || 'UNKNOWN'}). Mempertahankan data last-known-good fixtures sebelumnya.`);
+        }
       }
     } catch (err) {
       logger.warn(`[FootballScheduler] Gagal mengambil fixtures untuk ${cKey} di ${guild.name}: ${err.message}`);
     }
   }
 
-  // Saring fixtures melalui Production Guard dan daftarkan ke Watchlist
-  const safeFixtures = allFixtures.filter(fx => isFixtureValidForProduction(fx, options));
+  // Saring fixtures melalui Production Guard dan daftarkan ke Watchlist (hanya klub aktif)
+  const safeFixtures = existingFixtures.filter(fx => enabledClubs.includes(fx.clubKey) && isFixtureValidForProduction(fx, options));
   for (const fx of safeFixtures) {
     registerWatchlistFixture(fx, options);
   }
 
-  // Simpan cache fixtures ke state guild
-  saveGuildFootballState(guildId, {
-    lastSyncAt: new Date().toISOString(),
-    fixturesCache: safeFixtures
-  });
+  // Simpan cache fixtures ke state guild:
+  // Hanya perbarui lastSyncAt jika setidaknya ada fetch yang sukses
+  const stateUpdate = {
+    fixturesCache: safeFixtures,
+    lastAttemptAt: new Date().toISOString()
+  };
+  if (anyFetchSucceeded) {
+    stateUpdate.lastSyncAt = new Date().toISOString();
+  }
+  saveGuildFootballState(guildId, stateUpdate);
 
   // 2. Evaluasi Pengingat Pertandingan (Match Reminder)
   // Syarat: Waktu saat ini >= 07.00 WIB dan masih dalam batas hari yang sama (<= 22.00 WIB)
@@ -348,7 +369,7 @@ async function checkFootballForGuild(client, guildId, options = {}) {
     }
   }
 
-  const candidatesList = Array.from(candidateMatches.values()).filter(fx => isFixtureValidForProduction(fx, options));
+  const candidatesList = Array.from(candidateMatches.values()).filter(fx => enabledClubs.includes(fx.clubKey) && isFixtureValidForProduction(fx, options));
 
   for (const fx of candidatesList) {
     const fingerprint = buildMatchFingerprint(fx);
@@ -470,6 +491,11 @@ async function runSchedulerCycle(client) {
     for (const entry of Object.values(watchlist)) {
       if (entry.state === 'REPORT_SENT') continue;
 
+      // Jangan polling watchlist milik klub yang tidak diaktifkan oleh satu pun guild aktif,
+      // tetapi tetap pertahankan entri di watchlist storage
+      const isClubActiveInAnyGuild = entry.clubKey === 'persib' ? persibNeeded : (entry.clubKey === 'mancity' ? mancityNeeded : true);
+      if (!isClubActiveInAnyGuild) continue;
+
       // Periksa apakah sudah waktunya polling fixture ID ini
       if (entry.nextPollAt && entry.nextPollAt > now) continue;
 
@@ -480,7 +506,7 @@ async function runSchedulerCycle(client) {
       if (shouldPoll) {
         try {
           const freshFx = await footballService.fetchFixtureById(entry.fixtureId, entry.clubKey);
-          if (freshFx) {
+          if (freshFx && freshFx.status && freshFx.success !== false && !freshFx.isEmpty) {
             updateWatchlistEntry(entry.fixtureId, {
               status: freshFx.status,
               score: freshFx.score,
@@ -489,9 +515,17 @@ async function runSchedulerCycle(client) {
               venue: freshFx.venue,
               nextPollAt: calculateNextPollAt(freshFx)
             });
+          } else {
+            const nextRetry = (freshFx && (freshFx.nextBudgetAvailableAt || freshFx.retryAfter)) || (now + 5 * 60 * 1000);
+            updateWatchlistEntry(entry.fixtureId, {
+              nextPollAt: nextRetry
+            });
           }
         } catch (err) {
           logger.debug(`[FootballScheduler] Polling status watchlist fixture ${entry.fixtureId} gagal: ${err.message}`);
+          updateWatchlistEntry(entry.fixtureId, {
+            nextPollAt: now + 5 * 60 * 1000
+          });
         }
       }
     }
